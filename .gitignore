@@ -13,6 +13,7 @@ relay/data/
 **/*.sqlite-shm
 **/*.sqlite-wal
 **/google-services.json
+app/*-????????????.json
 .env
 .env.*
 !.env.example
