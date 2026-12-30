@@ -30,12 +30,12 @@ if (releaseSigningValues.any { !it.isNullOrBlank() } && !releaseSigningConfigure
 
 android {
     namespace = "dev.agentbridge.android"
-    compileSdk = 37
+    compileSdk = 36
 
     defaultConfig {
         applicationId = "in.co.rithamic.devicebridge"
         minSdk = 26
-        targetSdk = 37
+        targetSdk = 36
         versionCode = appVersionCode
         versionName = "0.1.0"
     }
