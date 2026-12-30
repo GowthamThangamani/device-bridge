@@ -1,0 +1,725 @@
+import { chmodSync, mkdirSync } from "node:fs";
+import { dirname, isAbsolute, join, resolve } from "node:path";
+import Database from "better-sqlite3";
+
+export interface AnswerChoice {
+  id: string;
+  label: string;
+}
+
+export interface PendingQuestion {
+  id: string;
+  title: string;
+  question: string;
+  choices: AnswerChoice[];
+  allowsFreeText: boolean;
+  expiresAt: string;
+}
+
+export interface ActivityEvent {
+  id: string;
+  title: string;
+  summary: string;
+  createdAt: string;
+  kind: "completed" | "stuck" | "screenshot";
+  screenshotId?: string;
+}
+
+export interface ClaimedCommand {
+  id: string;
+  kind: "copilot" | "screenshot";
+  instruction?: string;
+}
+
+export interface ScreenshotRecord {
+  id: string;
+  fileName: string;
+  sizeBytes: number;
+  expiresAt: string;
+}
+
+type HostRow = { id: string };
+type MobileRow = { id: string; host_id: string };
+type PairingRow = { host_id: string; expires_at: string };
+type RequestRow = {
+  id: string;
+  title: string;
+  question: string;
+  choices_json: string;
+  allows_free_text: number;
+  status: "pending" | "answered" | "expired" | "cancelled";
+  answer_text: string | null;
+  choice_id: string | null;
+  expires_at: string;
+};
+type RequestStatusRow = {
+  status: "pending" | "answered" | "expired" | "cancelled";
+  answer_text: string | null;
+  choice_id: string | null;
+};
+type EventRow = {
+  id: string;
+  title: string;
+  summary: string;
+  created_at: string;
+  kind: ActivityEvent["kind"];
+  screenshot_id: string | null;
+};
+type ScreenshotRow = {
+  id: string;
+  file_name: string;
+  size_bytes: number;
+  expires_at: string;
+};
+type ExpiredScreenshotRow = { id: string; file_name: string };
+type QueueCountRow = { count: number };
+type CommandRow = {
+  id: string;
+  kind: "copilot" | "screenshot";
+  instruction: string | null;
+};
+type PairingCountRow = { count: number };
+
+export type PairingResult =
+  | { kind: "paired"; hostId: string }
+  | { kind: "invalid" }
+  | { kind: "expired" }
+  | { kind: "device-limit" };
+
+export type AnswerResult =
+  | "answered"
+  | "not-found"
+  | "expired"
+  | "already-answered"
+  | "invalid-answer";
+
+export class RelayStore {
+  private readonly database: InstanceType<typeof Database>;
+
+  constructor(databasePath?: string) {
+    const dataDirectory = process.env.DATA_DIR
+      ? resolve(process.env.DATA_DIR)
+      : resolve("data");
+    const resolvedPath = databasePath
+      ? databasePath === ":memory:" || isAbsolute(databasePath)
+        ? databasePath
+        : resolve(databasePath)
+      : join(dataDirectory, "agentbridge.sqlite");
+
+    if (resolvedPath !== ":memory:") {
+      mkdirSync(dirname(resolvedPath), { recursive: true, mode: 0o700 });
+    }
+
+    this.database = new Database(resolvedPath);
+    this.database.pragma("foreign_keys = ON");
+    this.database.pragma("journal_mode = WAL");
+    this.database.exec(`
+      CREATE TABLE IF NOT EXISTS hosts (
+        id TEXT PRIMARY KEY,
+        token_hash TEXT NOT NULL UNIQUE,
+        created_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS pairing_codes (
+        code_hash TEXT PRIMARY KEY,
+        host_id TEXT NOT NULL REFERENCES hosts(id) ON DELETE CASCADE,
+        expires_at TEXT NOT NULL,
+        consumed_at TEXT
+      );
+      CREATE TABLE IF NOT EXISTS mobile_devices (
+        id TEXT PRIMARY KEY,
+        host_id TEXT NOT NULL REFERENCES hosts(id) ON DELETE CASCADE,
+        token_hash TEXT NOT NULL UNIQUE,
+        device_name TEXT NOT NULL,
+        platform TEXT NOT NULL,
+        push_token TEXT,
+        created_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS mobile_requests (
+        id TEXT PRIMARY KEY,
+        host_id TEXT NOT NULL REFERENCES hosts(id) ON DELETE CASCADE,
+        title TEXT NOT NULL,
+        question TEXT NOT NULL,
+        choices_json TEXT NOT NULL,
+        allows_free_text INTEGER NOT NULL,
+        status TEXT NOT NULL,
+        answer_text TEXT,
+        choice_id TEXT,
+        created_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        answered_at TEXT
+      );
+      CREATE TABLE IF NOT EXISTS commands (
+        id TEXT PRIMARY KEY,
+        host_id TEXT NOT NULL REFERENCES hosts(id) ON DELETE CASCADE,
+        mobile_device_id TEXT REFERENCES mobile_devices(id) ON DELETE SET NULL,
+        kind TEXT NOT NULL,
+        instruction TEXT,
+        status TEXT NOT NULL,
+        summary TEXT,
+        created_at TEXT NOT NULL,
+        started_at TEXT,
+        completed_at TEXT
+      );
+      CREATE TABLE IF NOT EXISTS activity_events (
+        id TEXT PRIMARY KEY,
+        host_id TEXT NOT NULL REFERENCES hosts(id) ON DELETE CASCADE,
+        title TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        screenshot_id TEXT,
+        created_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS screenshots (
+        id TEXT PRIMARY KEY,
+        host_id TEXT NOT NULL REFERENCES hosts(id) ON DELETE CASCADE,
+        file_name TEXT NOT NULL,
+        size_bytes INTEGER NOT NULL,
+        created_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS ix_mobile_devices_host
+        ON mobile_devices(host_id);
+      CREATE INDEX IF NOT EXISTS ix_mobile_requests_host_status
+        ON mobile_requests(host_id, status, expires_at);
+      CREATE INDEX IF NOT EXISTS ix_commands_host_status
+        ON commands(host_id, status, created_at);
+      CREATE INDEX IF NOT EXISTS ix_activity_events_host_created
+        ON activity_events(host_id, created_at);
+      CREATE INDEX IF NOT EXISTS ix_screenshots_expiry
+        ON screenshots(expires_at);
+    `);
+
+    if (resolvedPath !== ":memory:") {
+      chmodSync(resolvedPath, 0o600);
+    }
+  }
+
+  close(): void {
+    this.database.close();
+  }
+
+  createHost(id: string, tokenHash: string, createdAt: string): void {
+    this.database
+      .prepare("INSERT INTO hosts (id, token_hash, created_at) VALUES (?, ?, ?)")
+      .run(id, tokenHash, createdAt);
+  }
+
+  createPairingCode(hostId: string, codeHash: string, expiresAt: string): void {
+    const transaction = this.database.transaction(() => {
+      this.database
+        .prepare("DELETE FROM pairing_codes WHERE host_id = ? AND consumed_at IS NULL")
+        .run(hostId);
+      this.database
+        .prepare(
+          "INSERT INTO pairing_codes (code_hash, host_id, expires_at) VALUES (?, ?, ?)"
+        )
+        .run(codeHash, hostId, expiresAt);
+    });
+    transaction();
+  }
+
+  pairMobileDevice(input: {
+    codeHash: string;
+    deviceId: string;
+    tokenHash: string;
+    deviceName: string;
+    platform: string;
+    createdAt: string;
+  }): PairingResult {
+    const transaction = this.database.transaction((): PairingResult => {
+      const pairing = this.getRow<PairingRow>(
+        "SELECT host_id, expires_at FROM pairing_codes WHERE code_hash = ? AND consumed_at IS NULL",
+        input.codeHash
+      );
+      if (!pairing) return { kind: "invalid" };
+      if (Date.parse(pairing.expires_at) <= Date.parse(input.createdAt)) {
+        this.database
+          .prepare("DELETE FROM pairing_codes WHERE code_hash = ?")
+          .run(input.codeHash);
+        return { kind: "expired" };
+      }
+
+      const deviceCount = this.getRow<PairingCountRow>(
+        "SELECT COUNT(*) AS count FROM mobile_devices WHERE host_id = ?",
+        pairing.host_id
+      );
+      if ((deviceCount?.count ?? 0) >= 3) return { kind: "device-limit" };
+
+      const consumed = this.database
+        .prepare(
+          "UPDATE pairing_codes SET consumed_at = ? WHERE code_hash = ? AND consumed_at IS NULL"
+        )
+        .run(input.createdAt, input.codeHash);
+      if (consumed.changes !== 1) return { kind: "invalid" };
+
+      this.database
+        .prepare(
+          `INSERT INTO mobile_devices
+            (id, host_id, token_hash, device_name, platform, created_at)
+           VALUES (?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          input.deviceId,
+          pairing.host_id,
+          input.tokenHash,
+          input.deviceName,
+          input.platform,
+          input.createdAt
+        );
+      return { kind: "paired", hostId: pairing.host_id };
+    });
+    return transaction();
+  }
+
+  getHostIdForTokenHash(tokenHash: string): string | undefined {
+    return this.getRow<HostRow>(
+      "SELECT id FROM hosts WHERE token_hash = ?",
+      tokenHash
+    )?.id;
+  }
+
+  getMobileDeviceForTokenHash(
+    tokenHash: string
+  ): { id: string; hostId: string } | undefined {
+    const row = this.getRow<MobileRow>(
+      "SELECT id, host_id FROM mobile_devices WHERE token_hash = ?",
+      tokenHash
+    );
+    return row ? { id: row.id, hostId: row.host_id } : undefined;
+  }
+
+  hasPairedMobileDevices(hostId: string): boolean {
+    const row = this.getRow<QueueCountRow>(
+      "SELECT COUNT(*) AS count FROM mobile_devices WHERE host_id = ?",
+      hostId
+    );
+    return (row?.count ?? 0) > 0;
+  }
+
+  setPushToken(deviceId: string, hostId: string, pushToken: string): boolean {
+    const result = this.database
+      .prepare(
+        "UPDATE mobile_devices SET push_token = ? WHERE id = ? AND host_id = ?"
+      )
+      .run(pushToken, deviceId, hostId);
+    return result.changes === 1;
+  }
+
+  getPushTokens(hostId: string): string[] {
+    return this.getRows<{ push_token: string }>(
+      "SELECT push_token FROM mobile_devices WHERE host_id = ? AND push_token IS NOT NULL",
+      hostId
+    ).map((row) => row.push_token);
+  }
+
+  createCommand(input: {
+    id: string;
+    hostId: string;
+    mobileDeviceId: string;
+    instruction: string;
+    createdAt: string;
+  }): "created" | "queue-full" {
+    const transaction = this.database.transaction(() => {
+      const pending = this.getRow<QueueCountRow>(
+        "SELECT COUNT(*) AS count FROM commands WHERE host_id = ? AND status IN ('queued', 'running')",
+        input.hostId
+      );
+      if ((pending?.count ?? 0) >= 5) return "queue-full";
+
+      this.database
+        .prepare(
+          `INSERT INTO commands
+            (id, host_id, mobile_device_id, kind, instruction, status, created_at)
+           VALUES (?, ?, ?, 'copilot', ?, 'queued', ?)`
+        )
+        .run(
+          input.id,
+          input.hostId,
+          input.mobileDeviceId,
+          input.instruction,
+          input.createdAt
+        );
+      return "created";
+    });
+    return transaction();
+  }
+
+  createScreenshotCommand(input: {
+    id: string;
+    hostId: string;
+    mobileDeviceId: string;
+    createdAt: string;
+  }): "created" | "queue-full" {
+    const transaction = this.database.transaction(() => {
+      const pending = this.getRow<QueueCountRow>(
+        "SELECT COUNT(*) AS count FROM commands WHERE host_id = ? AND status IN ('queued', 'running')",
+        input.hostId
+      );
+      if ((pending?.count ?? 0) >= 5) return "queue-full";
+
+      this.database
+        .prepare(
+          `INSERT INTO commands
+            (id, host_id, mobile_device_id, kind, instruction, status, created_at)
+           VALUES (?, ?, ?, 'screenshot', NULL, 'queued', ?)`
+        )
+        .run(input.id, input.hostId, input.mobileDeviceId, input.createdAt);
+      return "created";
+    });
+    return transaction();
+  }
+
+  claimNextCommand(hostId: string, startedAt: string): ClaimedCommand | undefined {
+    const transaction = this.database.transaction((): ClaimedCommand | undefined => {
+      const command = this.getRow<CommandRow>(
+        "SELECT id, kind, instruction FROM commands WHERE host_id = ? AND status = 'queued' ORDER BY created_at LIMIT 1",
+        hostId
+      );
+      if (!command) return undefined;
+
+      const updated = this.database
+        .prepare(
+          "UPDATE commands SET status = 'running', started_at = ? WHERE id = ? AND host_id = ? AND status = 'queued'"
+        )
+        .run(startedAt, command.id, hostId);
+      if (updated.changes !== 1) return undefined;
+      return command.kind === "screenshot"
+        ? { id: command.id, kind: "screenshot" }
+        : { id: command.id, kind: "copilot", instruction: command.instruction ?? "" };
+    });
+    return transaction();
+  }
+
+  finishCommand(input: {
+    id: string;
+    hostId: string;
+    status: "completed" | "failed";
+    summary: string;
+    completedAt: string;
+    eventId: string;
+  }): boolean {
+    const transaction = this.database.transaction(() => {
+      const command = this.getRow<{ kind: "copilot" | "screenshot" }>(
+        "SELECT kind FROM commands WHERE id = ? AND host_id = ? AND status = 'running'",
+        input.id,
+        input.hostId
+      );
+      if (!command || (command.kind === "screenshot" && input.status !== "failed")) {
+        return false;
+      }
+
+      const updated = this.database
+        .prepare(
+          `UPDATE commands
+           SET status = ?, summary = ?, completed_at = ?
+           WHERE id = ? AND host_id = ? AND status = 'running'`
+        )
+        .run(
+          input.status,
+          input.summary,
+          input.completedAt,
+          input.id,
+          input.hostId
+        );
+      if (updated.changes !== 1) return false;
+
+      this.insertEvent({
+        id: input.eventId,
+        hostId: input.hostId,
+        title: command.kind === "screenshot"
+          ? "Screenshot request failed"
+          : input.status === "completed"
+            ? "Copilot task completed"
+            : "Copilot task stopped",
+        summary: input.summary,
+        kind: input.status === "completed" ? "completed" : "stuck",
+        createdAt: input.completedAt
+      });
+      return true;
+    });
+    return transaction();
+  }
+
+  createQuestion(input: {
+    id: string;
+    hostId: string;
+    title: string;
+    question: string;
+    choices: AnswerChoice[];
+    allowsFreeText: boolean;
+    createdAt: string;
+    expiresAt: string;
+  }): void {
+    this.database
+      .prepare(
+        `INSERT INTO mobile_requests
+          (id, host_id, title, question, choices_json, allows_free_text, status, created_at, expires_at)
+         VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)`
+      )
+      .run(
+        input.id,
+        input.hostId,
+        input.title,
+        input.question,
+        JSON.stringify(input.choices),
+        input.allowsFreeText ? 1 : 0,
+        input.createdAt,
+        input.expiresAt
+      );
+  }
+
+  getPendingQuestions(hostId: string, now: string): PendingQuestion[] {
+    this.database
+      .prepare(
+        "UPDATE mobile_requests SET status = 'expired' WHERE host_id = ? AND status = 'pending' AND expires_at <= ?"
+      )
+      .run(hostId, now);
+    return this.getRows<
+      Omit<RequestRow, "status" | "answer_text" | "choice_id">
+    >(
+      `SELECT id, title, question, choices_json, allows_free_text, expires_at
+       FROM mobile_requests
+       WHERE host_id = ? AND status = 'pending'
+       ORDER BY created_at`,
+      hostId
+    ).map((request) => {
+        return {
+          id: request.id,
+          title: request.title,
+          question: request.question,
+          choices: JSON.parse(request.choices_json) as AnswerChoice[],
+          allowsFreeText: request.allows_free_text === 1,
+          expiresAt: request.expires_at
+        };
+    });
+  }
+
+  answerQuestion(input: {
+    requestId: string;
+    hostId: string;
+    choiceId?: string;
+    text?: string;
+    answeredAt: string;
+  }): AnswerResult {
+    const transaction = this.database.transaction((): AnswerResult => {
+      const request = this.getRow<RequestRow>(
+        `SELECT id, title, question, choices_json, allows_free_text, status,
+                answer_text, choice_id, expires_at
+         FROM mobile_requests WHERE id = ? AND host_id = ?`,
+        input.requestId,
+        input.hostId
+      );
+      if (!request) return "not-found";
+      if (request.status !== "pending") return "already-answered";
+      if (Date.parse(request.expires_at) <= Date.parse(input.answeredAt)) {
+        this.database
+          .prepare("UPDATE mobile_requests SET status = 'expired' WHERE id = ?")
+          .run(input.requestId);
+        return "expired";
+      }
+
+      if (input.choiceId) {
+        const choices = JSON.parse(request.choices_json) as AnswerChoice[];
+        if (!choices.some((choice) => choice.id === input.choiceId)) {
+          return "invalid-answer";
+        }
+      } else if (!input.text || request.allows_free_text !== 1) {
+        return "invalid-answer";
+      }
+
+      this.database
+        .prepare(
+          `UPDATE mobile_requests
+           SET status = 'answered', answer_text = ?, choice_id = ?, answered_at = ?
+           WHERE id = ? AND status = 'pending'`
+        )
+        .run(input.text ?? null, input.choiceId ?? null, input.answeredAt, input.requestId);
+      return "answered";
+    });
+    return transaction();
+  }
+
+  getQuestionStatus(
+    requestId: string,
+    hostId: string,
+    now: string
+  ):
+    | { status: "pending" }
+    | { status: "expired" | "cancelled" }
+    | { status: "answered"; text: string | null; choiceId: string | null }
+    | undefined {
+    this.database
+      .prepare(
+        "UPDATE mobile_requests SET status = 'expired' WHERE id = ? AND host_id = ? AND status = 'pending' AND expires_at <= ?"
+      )
+      .run(requestId, hostId, now);
+    const row = this.getRow<RequestStatusRow>(
+      "SELECT status, answer_text, choice_id FROM mobile_requests WHERE id = ? AND host_id = ?",
+      requestId,
+      hostId
+    );
+    if (!row) return undefined;
+    if (row.status === "answered") {
+      return { status: "answered", text: row.answer_text, choiceId: row.choice_id };
+    }
+    if (row.status === "pending") return { status: "pending" };
+    return { status: row.status };
+  }
+
+  cancelQuestion(requestId: string, hostId: string): void {
+    this.database
+      .prepare(
+        "UPDATE mobile_requests SET status = 'cancelled' WHERE id = ? AND host_id = ? AND status = 'pending'"
+      )
+      .run(requestId, hostId);
+  }
+
+  addEvent(input: {
+    id: string;
+    hostId: string;
+    title: string;
+    summary: string;
+    kind: "completed" | "stuck";
+    createdAt: string;
+  }): void {
+    this.insertEvent(input);
+  }
+
+  private insertEvent(input: {
+    id: string;
+    hostId: string;
+    title: string;
+    summary: string;
+    kind: ActivityEvent["kind"];
+    createdAt: string;
+    screenshotId?: string;
+  }): void {
+    this.database
+      .prepare(
+        `INSERT INTO activity_events
+          (id, host_id, title, summary, kind, screenshot_id, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        input.id,
+        input.hostId,
+        input.title,
+        input.summary,
+        input.kind,
+        input.screenshotId ?? null,
+        input.createdAt
+      );
+  }
+
+  createScreenshot(input: {
+    id: string;
+    hostId: string;
+    commandId?: string;
+    fileName: string;
+    sizeBytes: number;
+    createdAt: string;
+    expiresAt: string;
+  }): boolean {
+    const transaction = this.database.transaction(() => {
+      if (input.commandId) {
+        const completed = this.database
+          .prepare(
+            `UPDATE commands
+             SET status = 'completed', summary = 'Desktop screenshot captured', completed_at = ?
+             WHERE id = ? AND host_id = ? AND kind = 'screenshot' AND status = 'running'`
+          )
+          .run(input.createdAt, input.commandId, input.hostId);
+        if (completed.changes !== 1) return false;
+      }
+
+      this.database
+        .prepare(
+          `INSERT INTO screenshots (id, host_id, file_name, size_bytes, created_at, expires_at)
+           VALUES (?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          input.id,
+          input.hostId,
+          input.fileName,
+          input.sizeBytes,
+          input.createdAt,
+          input.expiresAt
+        );
+      this.insertEvent({
+        id: input.id,
+        hostId: input.hostId,
+        title: "Desktop screenshot",
+        summary: "Tap to view the screenshot.",
+        kind: "screenshot",
+        screenshotId: input.id,
+        createdAt: input.createdAt
+      });
+      return true;
+    });
+    return transaction();
+  }
+
+  getScreenshot(hostId: string, id: string, now: string): ScreenshotRecord | undefined {
+    const row = this.getRow<ScreenshotRow>(
+      "SELECT id, file_name, size_bytes, expires_at FROM screenshots WHERE id = ? AND host_id = ? AND expires_at > ?",
+      id,
+      hostId,
+      now
+    );
+    return row
+      ? {
+          id: row.id,
+          fileName: row.file_name,
+          sizeBytes: row.size_bytes,
+          expiresAt: row.expires_at
+        }
+      : undefined;
+  }
+
+  pruneExpiredScreenshots(now: string): ExpiredScreenshotRow[] {
+    const transaction = this.database.transaction(() => {
+      const rows = this.getRows<ExpiredScreenshotRow>(
+        "SELECT id, file_name FROM screenshots WHERE expires_at <= ?",
+        now
+      );
+      if (rows.length > 0) {
+        this.database
+          .prepare("DELETE FROM screenshots WHERE expires_at <= ?")
+          .run(now);
+        const deleteEvent = this.database.prepare(
+          "DELETE FROM activity_events WHERE id = ? AND kind = 'screenshot'"
+        );
+        for (const row of rows) deleteEvent.run(row.id);
+      }
+      return rows;
+    });
+    return transaction();
+  }
+
+  getRecentEvents(hostId: string, limit = 30): ActivityEvent[] {
+    return this.getRows<EventRow>(
+      `SELECT id, title, summary, created_at, kind, screenshot_id
+       FROM activity_events WHERE host_id = ?
+       ORDER BY created_at DESC LIMIT ?`,
+      hostId,
+      limit
+    ).map((event) => {
+        return {
+          id: event.id,
+          title: event.title,
+          summary: event.summary,
+          createdAt: event.created_at,
+          kind: event.kind,
+          screenshotId: event.screenshot_id ?? undefined
+        };
+    });
+  }
+
+  private getRow<T>(sql: string, ...params: unknown[]): T | undefined {
+    return this.database.prepare(sql).get(...params) as T | undefined;
+  }
+
+  private getRows<T>(sql: string, ...params: unknown[]): T[] {
+    return this.database.prepare(sql).all(...params) as T[];
+  }
+}

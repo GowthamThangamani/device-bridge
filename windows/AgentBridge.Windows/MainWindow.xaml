@@ -1,0 +1,251 @@
+<Window x:Class="AgentBridge.Windows.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="AgentBridge Windows Host"
+        Height="800"
+        Width="1120"
+        MinHeight="680"
+        MinWidth="900"
+        Background="#F4F6FA"
+        Closing="Window_Closing"
+        WindowStartupLocation="CenterScreen">
+    <Window.Resources>
+        <Style TargetType="Button">
+            <Setter Property="Padding" Value="14,9" />
+            <Setter Property="Margin" Value="0,0,8,0" />
+            <Setter Property="FontSize" Value="14" />
+            <Setter Property="Foreground" Value="#FFFFFF" />
+            <Setter Property="Background" Value="#3759C7" />
+            <Setter Property="BorderThickness" Value="0" />
+            <Setter Property="Cursor" Value="Hand" />
+        </Style>
+    </Window.Resources>
+
+    <Grid Margin="26">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+
+        <StackPanel Grid.Row="0" Margin="0,0,0,18">
+            <TextBlock Text="AgentBridge · Windows host"
+                       FontSize="26"
+                       FontWeight="SemiBold"
+                       Foreground="#202633" />
+            <TextBlock Text="Visible, allowlisted controls for your Copilot CLI session."
+                       Margin="0,5,0,0"
+                       FontSize="14"
+                       Foreground="#66718A" />
+        </StackPanel>
+
+        <Border Grid.Row="1"
+                Padding="22"
+                Background="White"
+                BorderBrush="#E2E6EE"
+                BorderThickness="1"
+                CornerRadius="16">
+            <Grid>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="*" />
+                </Grid.RowDefinitions>
+
+                <Grid Grid.Row="0" Margin="0,0,0,18">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <StackPanel>
+                        <TextBlock Text="Host status"
+                                   FontSize="13"
+                                   Foreground="#66718A" />
+                        <TextBlock x:Name="HostStatusText"
+                                   Text="Relay not configured"
+                                   Margin="0,3,0,0"
+                                   FontSize="17"
+                                   FontWeight="SemiBold"
+                                   Foreground="#202633" />
+                    </StackPanel>
+                    <TextBlock x:Name="ModelProfileText"
+                               Grid.Column="1"
+                               VerticalAlignment="Center"
+                               Text="Requested model: GPT-6 Luna · max effort"
+                               FontSize="13"
+                               Foreground="#66718A" />
+                </Grid>
+
+                <Border Grid.Row="1"
+                        Padding="16"
+                        Margin="0,0,0,14"
+                        Background="#F7F8FC"
+                        BorderBrush="#E2E6EE"
+                        BorderThickness="1"
+                        CornerRadius="12">
+                    <Grid>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
+                        </Grid.RowDefinitions>
+                        <TextBlock Text="Secure relay"
+                                   FontSize="16"
+                                   FontWeight="SemiBold"
+                                   Foreground="#202633" />
+                        <Grid Grid.Row="1" Margin="0,8,0,0">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <TextBox x:Name="RelayUrlInput"
+                                     Grid.Column="0"
+                                     MinHeight="38"
+                                     Padding="9,7"
+                                     VerticalContentAlignment="Center"
+                                     ToolTip="Enter the HTTPS relay URL." />
+                            <Button x:Name="RegisterHostButton"
+                                    Grid.Column="1"
+                                    Margin="10,0,0,0"
+                                    Content="Register host"
+                                    Click="RegisterHostButton_Click" />
+                            <Button x:Name="NewPairingCodeButton"
+                                    Grid.Column="2"
+                                    Margin="2,0,0,0"
+                                    Content="New phone pairing code"
+                                    IsEnabled="False"
+                                    Click="NewPairingCodeButton_Click" />
+                        </Grid>
+                        <TextBlock x:Name="PairingCodeText"
+                                   Grid.Row="2"
+                                   Margin="0,8,0,0"
+                                   Text="Register this host to create a one-time phone pairing code."
+                                   TextWrapping="Wrap"
+                                   FontSize="13"
+                                   Foreground="#66718A" />
+                    </Grid>
+                </Border>
+
+                <Border Grid.Row="2"
+                        Padding="16"
+                        Margin="0,0,0,14"
+                        Background="#F7F8FC"
+                        BorderBrush="#E2E6EE"
+                        BorderThickness="1"
+                        CornerRadius="12">
+                    <StackPanel>
+                        <TextBlock Text="Approved workspace"
+                                   FontSize="16"
+                                   FontWeight="SemiBold"
+                                   Foreground="#202633" />
+                        <TextBlock Text="Copilot starts in the folder you select; existing CLI permissions still apply."
+                                   Margin="0,4,0,10"
+                                   FontSize="13"
+                                   Foreground="#66718A" />
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <TextBox x:Name="WorkspacePathInput"
+                                     Grid.Column="0"
+                                     MinHeight="38"
+                                     Padding="9,7"
+                                     VerticalContentAlignment="Center"
+                                     IsReadOnly="True"
+                                     ToolTip="Select the project folder Copilot may work in." />
+                            <Button x:Name="ChooseWorkspaceButton"
+                                    Grid.Column="1"
+                                    Margin="10,0,0,0"
+                                    Content="Choose folder"
+                                    Click="ChooseWorkspaceButton_Click" />
+                        </Grid>
+                    </StackPanel>
+                </Border>
+
+                <Grid Grid.Row="3" Margin="0,0,0,16">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+                    <Button x:Name="OpenCopilotButton"
+                            Grid.Column="0"
+                            Content="Open Copilot console"
+                            Click="OpenCopilotButton_Click" />
+                    <Button x:Name="CaptureScreenshotButton"
+                            Grid.Column="1"
+                            Content="Capture entire desktop"
+                            Background="#E8EDFA"
+                            Foreground="#3759C7"
+                            Click="CaptureScreenshotButton_Click" />
+                    <TextBlock x:Name="ScreenshotStatusText"
+                               Grid.Column="2"
+                               VerticalAlignment="Center"
+                               Margin="6,0,0,0"
+                               Text="All monitors are captured only when explicitly requested."
+                               TextWrapping="Wrap"
+                               FontSize="12"
+                               Foreground="#66718A" />
+                </Grid>
+
+                <Grid Grid.Row="4">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="120" />
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="*" />
+                    </Grid.RowDefinitions>
+
+                    <TextBlock Grid.Row="0"
+                               Text="Copilot instruction"
+                               FontSize="16"
+                               FontWeight="SemiBold"
+                               Foreground="#202633" />
+                    <TextBox x:Name="PromptInput"
+                             Grid.Row="1"
+                             Margin="0,8,0,10"
+                             Padding="10"
+                             AcceptsReturn="True"
+                             TextWrapping="Wrap"
+                             VerticalScrollBarVisibility="Auto"
+                             ToolTip="This is an instruction for Copilot, not a raw shell command." />
+                    <StackPanel Grid.Row="2" Orientation="Horizontal">
+                        <Button x:Name="RunPromptButton"
+                                Content="Run Copilot task"
+                                Click="RunPromptButton_Click" />
+                        <Button x:Name="CancelRunButton"
+                                Content="Cancel task"
+                                IsEnabled="False"
+                                Background="#FBE8E9"
+                                Foreground="#A52F3A"
+                                Click="CancelRunButton_Click" />
+                    </StackPanel>
+                    <TextBox x:Name="OutputLog"
+                             Grid.Row="3"
+                             Margin="0,12,0,0"
+                             Padding="10"
+                             IsReadOnly="True"
+                             AcceptsReturn="True"
+                             TextWrapping="Wrap"
+                             VerticalScrollBarVisibility="Auto"
+                             HorizontalScrollBarVisibility="Auto"
+                             Background="#202633"
+                             Foreground="#EEF1F7"
+                             FontFamily="Consolas"
+                             FontSize="12" />
+                </Grid>
+            </Grid>
+        </Border>
+
+        <TextBlock Grid.Row="2"
+                   Margin="2,12,2,0"
+                   Text="Remote phone actions are limited to Copilot instructions and explicit desktop screenshots. Copilot keeps its normal CLI permissions."
+                   TextWrapping="Wrap"
+                   FontSize="12"
+                   Foreground="#66718A" />
+    </Grid>
+</Window>
