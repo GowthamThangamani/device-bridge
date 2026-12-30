@@ -109,7 +109,7 @@ dotnet run --project .\windows\AgentBridge.Windows\AgentBridge.Windows.csproj
 ```
 
 In the Windows app, enter `https://relay.rithamic.co.in`, register the host, and copy its one-time
-pairing code. In **Copilot Communicator** on the phone, tap **Pair device**, enter that relay URL
+pairing code. In **Device Bridge** on the phone, tap **Pair device**, enter that relay URL
 and code, then connect. Pairing codes expire after ten minutes. Keep the Windows host running and
 signed in to Copilot CLI, with a workspace selected.
 
@@ -118,6 +118,20 @@ appears in **Recent activity**. To test question-and-answer, ask Copilot to use
 `request_mobile_input` for a question and wait; answer it in the phone app and confirm Copilot
 resumes. Keep the phone app open during this test: background push alerts are unavailable until
 Firebase is configured.
+
+## Google Play publishing
+
+The Play listing uses the display name `Device Bridge` and application ID
+`in.co.rithamic.devicebridge`. A signed Android App Bundle requires a separate upload keystore;
+the Play service-account JSON only authorizes Publisher API calls. Keep both out of this public
+repository and store CI values only in the private publishing environment.
+
+Create the app entry in Play Console, opt into Play App Signing, and upload the first signed AAB
+manually through the Console. After that initial upload, the private manual workflow can publish
+subsequent AABs to the internal-testing track. It expects these private environment secrets:
+`PLAY_SERVICE_ACCOUNT_JSON`, `ANDROID_UPLOAD_KEYSTORE_BASE64`,
+`ANDROID_UPLOAD_KEYSTORE_PASSWORD`, `ANDROID_UPLOAD_KEY_ALIAS`, and
+`ANDROID_UPLOAD_KEY_PASSWORD`.
 
 ## Public-repository hygiene
 

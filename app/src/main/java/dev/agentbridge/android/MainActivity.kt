@@ -139,7 +139,7 @@ class MainActivity : Activity() {
         }
 
         content.addView(
-            label("Copilot Communicator", 28f, COLOR_TEXT, bold = true),
+            label("Device Bridge", 28f, COLOR_TEXT, bold = true),
             spacedParams(bottom = 4)
         )
         content.addView(
@@ -836,7 +836,7 @@ class MainActivity : Activity() {
         const val PREFERENCES_NAME = "relay_settings"
         const val KEY_RELAY_URL = "relay_url"
         const val KEY_DEVICE_ID = "device_id"
-        const val EXTRA_REQUEST_ID = "dev.agentbridge.android.REQUEST_ID"
+        const val EXTRA_REQUEST_ID = "in.co.rithamic.devicebridge.REQUEST_ID"
         const val POLL_INTERVAL_MS = 30_000L
         const val REQUEST_NOTIFICATION_PERMISSION = 1001
 
