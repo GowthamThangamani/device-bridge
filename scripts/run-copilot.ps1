@@ -26,6 +26,7 @@ if ($copilot.CommandType -notin @('Application', 'ExternalScript')) {
 $arguments = @(
     '--model', $Model,
     '--reasoning-effort', $ReasoningEffort,
+    '--silent',
     '--prompt', $Prompt
 )
 if ($McpConfig) {

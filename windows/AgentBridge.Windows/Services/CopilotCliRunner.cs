@@ -2,16 +2,20 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 
 namespace AgentBridge.Windows.Services;
+
+public sealed record CopilotRunResult(int ExitCode, string StandardOutput);
 
 public sealed class CopilotCliRunner
 {
     public const string ModelId = "gpt-6-luna";
     public const string ReasoningEffort = "max";
+    public const int MaxMobileSummaryLength = 1000;
 
-    public async Task<int> RunPromptAsync(
+    public async Task<CopilotRunResult> RunPromptAsync(
         string workspace,
         string prompt,
         Action<string> onOutput,
@@ -70,7 +74,8 @@ public sealed class CopilotCliRunner
             throw new InvalidOperationException("PowerShell did not start the Copilot runner.");
         }
 
-        var stdoutTask = PumpOutputAsync(process.StandardOutput, "OUT", onOutput);
+        var capturedOutput = new StringBuilder();
+        var stdoutTask = PumpOutputAsync(process.StandardOutput, "OUT", onOutput, capturedOutput);
         var stderrTask = PumpOutputAsync(process.StandardError, "ERR", onOutput);
         using var cancellationRegistration = cancellationToken.Register(() =>
         {
@@ -102,7 +107,26 @@ public sealed class CopilotCliRunner
         }
 
         await Task.WhenAll(stdoutTask, stderrTask);
-        return process.ExitCode;
+        return new CopilotRunResult(process.ExitCode, capturedOutput.ToString());
+    }
+
+    public static string FormatMobileSummary(string standardOutput)
+    {
+        var response = standardOutput.Trim();
+        if (response.Length == 0)
+        {
+            return "Copilot completed without a text response. Check the Windows host log.";
+        }
+
+        const string truncationNotice =
+            "\n\n[Response truncated to fit the mobile activity limit.]";
+        if (response.Length <= MaxMobileSummaryLength)
+        {
+            return response;
+        }
+
+        return response[..(MaxMobileSummaryLength - truncationNotice.Length)].TrimEnd()
+            + truncationNotice;
     }
 
     public static McpConfigLease? CreateMcpConfigLease(
@@ -183,10 +207,12 @@ public sealed class CopilotCliRunner
     private static async Task PumpOutputAsync(
         StreamReader reader,
         string streamName,
-        Action<string> onOutput)
+        Action<string> onOutput,
+        StringBuilder? capturedOutput = null)
     {
         while (await reader.ReadLineAsync() is { } line)
         {
+            capturedOutput?.AppendLine(line);
             onOutput($"{streamName}: {line}");
         }
     }

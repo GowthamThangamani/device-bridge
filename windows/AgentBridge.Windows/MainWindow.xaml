@@ -100,6 +100,7 @@
                                 <ColumnDefinition Width="*" />
                                 <ColumnDefinition Width="Auto" />
                                 <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="Auto" />
                             </Grid.ColumnDefinitions>
                             <TextBox x:Name="RelayUrlInput"
                                      Grid.Column="0"
@@ -118,6 +119,12 @@
                                     Content="New phone pairing code"
                                     IsEnabled="False"
                                     Click="NewPairingCodeButton_Click" />
+                            <Button x:Name="ShowPairingQrButton"
+                                    Grid.Column="3"
+                                    Margin="2,0,0,0"
+                                    Content="Show QR code"
+                                    IsEnabled="False"
+                                    Click="ShowPairingQrButton_Click" />
                         </Grid>
                         <TextBlock x:Name="PairingCodeText"
                                    Grid.Row="2"

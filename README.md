@@ -12,14 +12,17 @@ the app is open.
 ## How it works
 
 1. Register the Windows host with the HTTPS relay. The host stores its bearer token encrypted with
-   Windows DPAPI for the current user and displays a one-time pairing code.
-2. Pair the Android app using that code. Android stores its token encrypted with Android Keystore.
-   Pairing codes expire after ten minutes; one host can pair up to three phones.
+   Windows DPAPI for the current user and creates a one-time pairing QR code containing the relay
+   URL and code.
+2. In the Android app, scan that QR code to fill in the URL and code, or enter them manually.
+   Android stores its token encrypted with Android Keystore. Pairing codes expire after ten minutes;
+   one host can pair up to three phones.
 3. Select an approved workspace in the Windows app. It polls for phone requests and passes
    instructions to Copilot CLI with `gpt-6-luna` and `max` reasoning effort.
-4. Copilot can call the `request_mobile_input` MCP tool and wait up to 30 minutes for a phone
+4. Copilot's final response is returned to the phone's recent activity along with the task status.
+5. Copilot can call the `request_mobile_input` MCP tool and wait up to 30 minutes for a phone
    response. The `send_mobile_update` tool records completion or stuck updates.
-5. Screenshot requests capture all monitors only when explicitly requested. The relay stores the
+6. Screenshot requests capture all monitors only when explicitly requested. The relay stores the
    PNG for up to 24 hours; screenshots are limited to 25 MiB and can only be fetched by a paired
    phone for that host.
 

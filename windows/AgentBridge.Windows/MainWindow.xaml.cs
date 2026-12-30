@@ -5,8 +5,12 @@ using System.Net.Http;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
 using AgentBridge.Windows.Services;
 using Microsoft.Win32;
+using QRCoder;
 
 namespace AgentBridge.Windows;
 
@@ -14,6 +18,7 @@ public partial class MainWindow : Window
 {
     private static readonly TimeSpan CommandPollInterval = TimeSpan.FromSeconds(2);
     private static readonly TimeSpan RelayRetryInterval = TimeSpan.FromSeconds(5);
+    private const string PairingQrType = "device-bridge-pairing";
 
     private readonly CopilotCliRunner _copilotRunner = new();
     private readonly HostConfigurationStore _configurationStore = new();
@@ -23,6 +28,7 @@ public partial class MainWindow : Window
     private RelayHostClient? _relayClient;
     private HostConfiguration? _hostConfiguration;
     private string? _approvedWorkspace;
+    private BitmapSource? _pairingQrCode;
     private bool _isClosing;
 
     public MainWindow()
@@ -126,6 +132,8 @@ public partial class MainWindow : Window
         }
 
         NewPairingCodeButton.IsEnabled = false;
+        ShowPairingQrButton.IsEnabled = false;
+        _pairingQrCode = null;
         try
         {
             var pairing = await _relayClient.CreatePairingCodeAsync(CancellationToken.None);
@@ -141,6 +149,51 @@ public partial class MainWindow : Window
         {
             NewPairingCodeButton.IsEnabled = _relayClient is not null;
         }
+    }
+
+    private void ShowPairingQrButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_pairingQrCode is null)
+        {
+            return;
+        }
+
+        var content = new StackPanel
+        {
+            Width = 320,
+            Margin = new Thickness(20)
+        };
+        content.Children.Add(new TextBlock
+        {
+            Text = "In Device Bridge, tap Pair device and scan this QR code. The relay URL and one-time code will be filled in.",
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 0, 0, 12)
+        });
+        content.Children.Add(new Image
+        {
+            Source = _pairingQrCode,
+            Width = 260,
+            Height = 260,
+            Stretch = Stretch.Uniform,
+            HorizontalAlignment = HorizontalAlignment.Center
+        });
+        content.Children.Add(new TextBlock
+        {
+            Text = PairingCodeText.Text,
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 12, 0, 0)
+        });
+
+        var dialog = new Window
+        {
+            Title = "Pair Device Bridge",
+            Owner = this,
+            Content = content,
+            SizeToContent = SizeToContent.WidthAndHeight,
+            ResizeMode = ResizeMode.NoResize,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner
+        };
+        dialog.ShowDialog();
     }
 
     private void OpenCopilotButton_Click(object sender, RoutedEventArgs e)
@@ -247,23 +300,23 @@ public partial class MainWindow : Window
 
         try
         {
-            var exitCode = await _copilotRunner.RunPromptAsync(
+            var result = await _copilotRunner.RunPromptAsync(
                 workspace,
                 prompt,
                 line => Dispatcher.BeginInvoke(() => AppendLog(line)),
                 _runCancellation.Token,
                 _hostConfiguration?.RelayUrl,
                 _hostConfiguration?.HostToken);
-            var completed = exitCode == 0;
+            var completed = result.ExitCode == 0;
             AppendLog(completed
                 ? "Copilot task completed."
-                : $"Copilot exited with code {exitCode}.");
+                : $"Copilot exited with code {result.ExitCode}.");
             await PublishLocalTaskEventAsync(
                 completed ? "completed" : "stuck",
                 completed ? "Copilot task completed" : "Copilot task stopped",
                 completed
-                    ? "The Windows host Copilot task completed."
-                    : $"Copilot exited with code {exitCode}.");
+                    ? CopilotCliRunner.FormatMobileSummary(result.StandardOutput)
+                    : $"Copilot exited with code {result.ExitCode}.");
         }
         catch (OperationCanceledException)
         {
@@ -402,6 +455,47 @@ public partial class MainWindow : Window
     {
         PairingCodeText.Text =
             $"Phone pairing code: {pairingCode} · expires {expiresAt.ToLocalTime():g}";
+        ShowPairingQrButton.IsEnabled = false;
+        _pairingQrCode = null;
+
+        var relayUrl = _hostConfiguration?.RelayUrl;
+        if (string.IsNullOrWhiteSpace(relayUrl))
+        {
+            AppendLog("Could not create a pairing QR code because the relay URL is unavailable.");
+            return;
+        }
+
+        var payload = JsonSerializer.Serialize(new
+        {
+            type = PairingQrType,
+            version = 1,
+            relayUrl,
+            pairingCode
+        });
+
+        try
+        {
+            using var generator = new QRCodeGenerator();
+            using var qrData = generator.CreateQrCode(payload, QRCodeGenerator.ECCLevel.Q);
+            using var qrCode = new PngByteQRCode(qrData);
+            var png = qrCode.GetGraphic(8);
+            using var stream = new MemoryStream(png);
+            var image = new BitmapImage();
+            image.BeginInit();
+            image.CacheOption = BitmapCacheOption.OnLoad;
+            image.StreamSource = stream;
+            image.EndInit();
+            image.Freeze();
+
+            _pairingQrCode = image;
+            ShowPairingQrButton.IsEnabled = true;
+        }
+        catch (Exception exception) when (
+            exception is ArgumentException or InvalidOperationException or NotSupportedException)
+        {
+            PairingCodeText.Text += " · QR unavailable; enter the URL and code manually.";
+            AppendLog($"Could not create the pairing QR code: {exception.Message}");
+        }
     }
 
     private void StartPollingIfReady()
@@ -541,17 +635,17 @@ public partial class MainWindow : Window
         var summary = "Copilot could not complete the task. Check the Windows host log.";
         try
         {
-            var exitCode = await _copilotRunner.RunPromptAsync(
+            var result = await _copilotRunner.RunPromptAsync(
                 workspace,
                 command.Instruction ?? string.Empty,
                 line => Dispatcher.BeginInvoke(() => AppendLog($"Remote {line}")),
                 runCancellation.Token,
                 configuration.RelayUrl,
                 configuration.HostToken);
-            status = exitCode == 0 ? "completed" : "failed";
-            summary = exitCode == 0
-                ? "Copilot completed the task."
-                : $"Copilot exited with code {exitCode}. Check the Windows host log.";
+            status = result.ExitCode == 0 ? "completed" : "failed";
+            summary = result.ExitCode == 0
+                ? CopilotCliRunner.FormatMobileSummary(result.StandardOutput)
+                : $"Copilot exited with code {result.ExitCode}. Check the Windows host log.";
         }
         catch (OperationCanceledException) when (runCancellation.IsCancellationRequested)
         {

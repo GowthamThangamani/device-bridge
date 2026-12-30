@@ -27,6 +27,9 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import com.google.mlkit.vision.barcode.common.Barcode
+import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions
+import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
 import dev.agentbridge.android.data.ActivityEvent
 import dev.agentbridge.android.data.CommunicatorApi
 import dev.agentbridge.android.data.InboxSnapshot
@@ -36,6 +39,7 @@ import dev.agentbridge.android.data.SecureTokenStore
 import com.google.firebase.FirebaseApp
 import com.google.firebase.messaging.FirebaseMessaging
 import org.json.JSONException
+import org.json.JSONObject
 import java.io.IOException
 import java.security.GeneralSecurityException
 import java.util.concurrent.Executors
@@ -395,7 +399,10 @@ class MainActivity : Activity() {
     private fun informationCard(message: String): View =
         card().apply { addView(label(message, 14f, COLOR_MUTED)) }
 
-    private fun showPairingDialog() {
+    private fun showPairingDialog(
+        initialRelayUrl: String? = relayUrl,
+        initialPairingCode: String = ""
+    ) {
         val form = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(20), dp(8), dp(20), dp(4))
@@ -404,23 +411,35 @@ class MainActivity : Activity() {
             hint = "Relay HTTPS URL"
             isSingleLine = true
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
-            setText(relayUrl.orEmpty())
+            setText(initialRelayUrl.orEmpty())
         }
         val codeInput = EditText(this).apply {
             hint = "One-time pairing code"
             isSingleLine = true
             inputType = InputType.TYPE_CLASS_TEXT
         }
+        codeInput.setText(initialPairingCode)
         form.addView(urlInput, spacedParams(bottom = 8))
         form.addView(codeInput)
 
         val dialog = AlertDialog.Builder(this)
             .setTitle("Pair this phone")
-            .setMessage("Enter the HTTPS relay address and the one-time code from the Windows host.")
+            .setMessage("Scan the QR code shown on the Windows host, or enter the HTTPS relay address and one-time code.")
             .setView(form)
             .setNegativeButton("Cancel", null)
             .setPositiveButton("Connect", null)
             .create()
+
+        form.addView(
+            actionButton("Scan pairing QR", false) {
+                val enteredRelayUrl = urlInput.text.toString()
+                val enteredPairingCode = codeInput.text.toString()
+                dialog.dismiss()
+                scanPairingQrCode(enteredRelayUrl, enteredPairingCode)
+            },
+            0,
+            spacedParams(bottom = 8)
+        )
 
         dialog.setOnShowListener {
             dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
@@ -439,6 +458,73 @@ class MainActivity : Activity() {
             }
         }
         dialog.show()
+    }
+
+    private fun scanPairingQrCode(initialRelayUrl: String, initialPairingCode: String) {
+        val options = GmsBarcodeScannerOptions.Builder()
+            .setBarcodeFormats(Barcode.FORMAT_QR_CODE)
+            .enableAutoZoom()
+            .build()
+
+        GmsBarcodeScanning.getClient(this, options)
+            .startScan()
+            .addOnSuccessListener(this) { barcode ->
+                val pairing = parsePairingQrPayload(barcode.rawValue)
+                if (pairing == null) {
+                    showPairingDialog(initialRelayUrl, initialPairingCode)
+                    Toast.makeText(
+                        this,
+                        "That QR code is not a Device Bridge pairing code.",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    return@addOnSuccessListener
+                }
+
+                showPairingDialog(pairing.relayUrl, pairing.pairingCode)
+                Toast.makeText(
+                    this,
+                    "Pairing details filled in. Tap Connect.",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+            .addOnCanceledListener(this) {
+                showPairingDialog(initialRelayUrl, initialPairingCode)
+            }
+            .addOnFailureListener(this) {
+                showPairingDialog(initialRelayUrl, initialPairingCode)
+                Toast.makeText(
+                    this,
+                    "QR scanning is unavailable. Enter the URL and code manually.",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+    }
+
+    private fun parsePairingQrPayload(rawValue: String?): PairingQrDetails? {
+        if (rawValue.isNullOrBlank() || rawValue.length > MAX_PAIRING_QR_LENGTH) {
+            return null
+        }
+
+        return try {
+            val payload = JSONObject(rawValue)
+            if (payload.optString("type") != PAIRING_QR_TYPE ||
+                payload.optInt("version") != PAIRING_QR_VERSION
+            ) {
+                return null
+            }
+
+            val endpoint = payload.optString("relayUrl").trim().trimEnd('/')
+            val pairingCode = payload.optString("pairingCode").trim()
+            if (endpoint.isBlank() || !endpoint.startsWith("https://", ignoreCase = true) ||
+                pairingCode.isBlank()
+            ) {
+                null
+            } else {
+                PairingQrDetails(endpoint, pairingCode)
+            }
+        } catch (_: JSONException) {
+            null
+        }
     }
 
     private fun pairWithRelay(endpoint: String, pairingCode: String) {
@@ -839,6 +925,9 @@ class MainActivity : Activity() {
         const val EXTRA_REQUEST_ID = "in.co.rithamic.devicebridge.REQUEST_ID"
         const val POLL_INTERVAL_MS = 30_000L
         const val REQUEST_NOTIFICATION_PERMISSION = 1001
+        const val PAIRING_QR_TYPE = "device-bridge-pairing"
+        const val PAIRING_QR_VERSION = 1
+        const val MAX_PAIRING_QR_LENGTH = 4096
 
         val COLOR_BACKGROUND = Color.rgb(244, 246, 250)
         val COLOR_TEXT = Color.rgb(32, 38, 51)
@@ -850,3 +939,8 @@ class MainActivity : Activity() {
         val COLOR_ERROR = Color.rgb(177, 42, 55)
     }
 }
+
+private data class PairingQrDetails(
+    val relayUrl: String,
+    val pairingCode: String
+)
