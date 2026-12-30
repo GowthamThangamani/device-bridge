@@ -53,6 +53,9 @@ android {
 
     buildTypes {
         getByName("release") {
+            ndk {
+                debugSymbolLevel = "FULL"
+            }
             if (releaseSigningConfigured) {
                 signingConfig = signingConfigs.getByName("release")
             }
