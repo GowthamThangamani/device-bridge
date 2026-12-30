@@ -21,7 +21,8 @@ public sealed class CopilotCliRunner
         Action<string> onOutput,
         CancellationToken cancellationToken,
         string? relayUrl = null,
-        string? hostToken = null)
+        string? hostToken = null,
+        string? sessionId = null)
     {
         if (!Directory.Exists(workspace))
         {
@@ -34,6 +35,10 @@ public sealed class CopilotCliRunner
         if (prompt.Length > 20_000)
         {
             throw new ArgumentException("Copilot prompt exceeds the 20,000 character limit.", nameof(prompt));
+        }
+        if (sessionId is not null && !Guid.TryParseExact(sessionId, "D", out _))
+        {
+            throw new ArgumentException("Copilot session ID must be a UUID.", nameof(sessionId));
         }
 
         using var mcpConfig = CreateMcpConfigLease(relayUrl, hostToken);
@@ -62,6 +67,11 @@ public sealed class CopilotCliRunner
         startInfo.ArgumentList.Add(ModelId);
         startInfo.ArgumentList.Add("-ReasoningEffort");
         startInfo.ArgumentList.Add(ReasoningEffort);
+        if (sessionId is not null)
+        {
+            startInfo.ArgumentList.Add("-SessionId");
+            startInfo.ArgumentList.Add(sessionId);
+        }
         if (mcpConfig is not null)
         {
             startInfo.ArgumentList.Add("-McpConfig");

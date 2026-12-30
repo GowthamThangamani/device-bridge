@@ -19,7 +19,8 @@ public sealed record HostPairingCode(
 public sealed record HostCommand(
     string Id,
     string Kind,
-    string? Instruction);
+    string? Instruction,
+    string? SessionId = null);
 
 public sealed class RelayHostClient : IDisposable
 {

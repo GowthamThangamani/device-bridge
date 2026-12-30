@@ -14,7 +14,10 @@ param(
 
     [Parameter(Mandatory = $false)]
     [ValidateNotNullOrEmpty()]
-    [string]$McpConfig
+    [string]$McpConfig,
+
+    [Parameter(Mandatory = $false)]
+    [string]$SessionId
 )
 
 $ErrorActionPreference = 'Stop'
@@ -26,9 +29,12 @@ if ($copilot.CommandType -notin @('Application', 'ExternalScript')) {
 $arguments = @(
     '--model', $Model,
     '--reasoning-effort', $ReasoningEffort,
-    '--silent',
-    '--prompt', $Prompt
+    '--silent'
 )
+if ($SessionId) {
+    $arguments += @('--session-id', $SessionId)
+}
+$arguments += @('--prompt', $Prompt)
 if ($McpConfig) {
     $arguments += @('--additional-mcp-config', "@$McpConfig")
 }

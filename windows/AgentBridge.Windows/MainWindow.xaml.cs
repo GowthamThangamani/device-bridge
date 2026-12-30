@@ -19,6 +19,7 @@ public partial class MainWindow : Window
     private static readonly TimeSpan CommandPollInterval = TimeSpan.FromSeconds(2);
     private static readonly TimeSpan RelayRetryInterval = TimeSpan.FromSeconds(5);
     private const string PairingQrType = "device-bridge-pairing";
+    private const int MaxLogCharacters = 500_000;
 
     private readonly CopilotCliRunner _copilotRunner = new();
     private readonly HostConfigurationStore _configurationStore = new();
@@ -29,6 +30,8 @@ public partial class MainWindow : Window
     private HostConfiguration? _hostConfiguration;
     private string? _approvedWorkspace;
     private BitmapSource? _pairingQrCode;
+    private Window? _liveLogWindow;
+    private TextBox? _liveLogOutput;
     private bool _isClosing;
 
     public MainWindow()
@@ -402,6 +405,58 @@ public partial class MainWindow : Window
         }
     }
 
+    private void ViewLiveLogButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_liveLogWindow is { IsVisible: true })
+        {
+            _liveLogWindow.Activate();
+            return;
+        }
+
+        var logOutput = new TextBox
+        {
+            Text = OutputLog.Text,
+            IsReadOnly = true,
+            AcceptsReturn = true,
+            TextWrapping = TextWrapping.NoWrap,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Auto,
+            Background = new SolidColorBrush(Color.FromRgb(10, 12, 16)),
+            Foreground = new SolidColorBrush(Color.FromRgb(226, 232, 240)),
+            CaretBrush = new SolidColorBrush(Color.FromRgb(226, 232, 240)),
+            FontFamily = new FontFamily("Consolas"),
+            FontSize = 13,
+            Padding = new Thickness(12),
+            BorderThickness = new Thickness(0)
+        };
+        var window = new Window
+        {
+            Title = "Device Bridge - Live Copilot log",
+            Owner = this,
+            Content = logOutput,
+            Width = 900,
+            Height = 580,
+            MinWidth = 560,
+            MinHeight = 360,
+            Background = new SolidColorBrush(Color.FromRgb(10, 12, 16)),
+            WindowStartupLocation = WindowStartupLocation.CenterOwner
+        };
+        _liveLogWindow = window;
+        _liveLogOutput = logOutput;
+        window.Closed += (_, _) =>
+        {
+            if (ReferenceEquals(_liveLogWindow, window))
+            {
+                _liveLogWindow = null;
+                _liveLogOutput = null;
+            }
+        };
+        window.Show();
+        logOutput.CaretIndex = logOutput.Text.Length;
+        logOutput.ScrollToEnd();
+        AppendLog("Opened the live Copilot activity log.");
+    }
+
     private void LoadHostConfiguration()
     {
         try
@@ -620,6 +675,9 @@ public partial class MainWindow : Window
 
         var configuration = _hostConfiguration
             ?? throw new InvalidOperationException("Relay configuration disappeared.");
+        var sessionLabel = command.SessionId is { Length: >= 8 } sessionId
+            ? sessionId[..8]
+            : "new";
         using var runCancellation =
             CancellationTokenSource.CreateLinkedTokenSource(hostCancellationToken);
         _runCancellation = runCancellation;
@@ -628,7 +686,9 @@ public partial class MainWindow : Window
             RunPromptButton.IsEnabled = false;
             CancelRunButton.IsEnabled = true;
             HostStatusText.Text = "Running a Copilot task from the phone";
-            AppendLog($"Received a phone task for the approved workspace: {workspace}");
+            AppendLog(
+                $"Received a phone task for the approved workspace: {workspace} (session {sessionLabel}).");
+            AppendLog($"Starting or resuming Copilot session {sessionLabel}.");
         });
 
         var status = "failed";
@@ -641,11 +701,15 @@ public partial class MainWindow : Window
                 line => Dispatcher.BeginInvoke(() => AppendLog($"Remote {line}")),
                 runCancellation.Token,
                 configuration.RelayUrl,
-                configuration.HostToken);
+                configuration.HostToken,
+                command.SessionId);
             status = result.ExitCode == 0 ? "completed" : "failed";
             summary = result.ExitCode == 0
                 ? CopilotCliRunner.FormatMobileSummary(result.StandardOutput)
                 : $"Copilot exited with code {result.ExitCode}. Check the Windows host log.";
+            AppendLog(result.ExitCode == 0
+                ? $"Phone task completed in Copilot session {sessionLabel}."
+                : $"Phone task failed with exit code {result.ExitCode}.");
         }
         catch (OperationCanceledException) when (runCancellation.IsCancellationRequested)
         {
@@ -801,7 +865,36 @@ public partial class MainWindow : Window
 
     private void AppendLog(string message)
     {
-        OutputLog.AppendText($"[{DateTime.Now:HH:mm:ss}] {message}{Environment.NewLine}");
-        OutputLog.ScrollToEnd();
+        if (!Dispatcher.CheckAccess())
+        {
+            _ = Dispatcher.BeginInvoke(new Action(() => AppendLog(message)));
+            return;
+        }
+
+        var line = $"[{DateTime.Now:HH:mm:ss}] {message}{Environment.NewLine}";
+        AppendLogEntry(OutputLog, line);
+        if (_liveLogOutput is not null)
+        {
+            AppendLogEntry(_liveLogOutput, line);
+        }
+    }
+
+    private static void AppendLogEntry(TextBox output, string line)
+    {
+        output.AppendText(line);
+        if (output.Text.Length > MaxLogCharacters)
+        {
+            var startIndex = output.Text.Length - MaxLogCharacters;
+            var nextLine = output.Text.IndexOf(
+                Environment.NewLine,
+                startIndex,
+                StringComparison.Ordinal);
+            output.Text = nextLine >= 0
+                ? output.Text[(nextLine + Environment.NewLine.Length)..]
+                : output.Text[startIndex..];
+        }
+
+        output.CaretIndex = output.Text.Length;
+        output.ScrollToEnd();
     }
 }

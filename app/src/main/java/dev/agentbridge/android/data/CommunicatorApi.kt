@@ -66,6 +66,10 @@ class CommunicatorApi(
     }
 
     @Throws(IOException::class, JSONException::class)
+    fun closeCopilotSession(): Boolean =
+        execute("POST", "/v1/mobile/session/close", JSONObject()).getBoolean("closed")
+
+    @Throws(IOException::class, JSONException::class)
     fun requestScreenshot(): String =
         execute("POST", "/v1/mobile/screenshots/request")
             .requiredString("commandId")

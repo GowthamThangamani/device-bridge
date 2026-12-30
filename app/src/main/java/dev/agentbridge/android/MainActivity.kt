@@ -61,6 +61,7 @@ class MainActivity : Activity() {
     private var pushTokenRequestInFlight = false
     private var requestedRequestId: String? = null
     private var taskDraft = ""
+    private var copilotSessionStatus: String? = null
 
     private val pollRunnable = object : Runnable {
         override fun run() {
@@ -393,6 +394,22 @@ class MainActivity : Activity() {
             LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         )
         card.addView(commandActions)
+        card.addView(
+            label(
+                copilotSessionStatus
+                    ?: "Follow-up instructions use the same Copilot session until you close it. Queued or running tasks will finish after closing.",
+                13f,
+                COLOR_MUTED
+            ),
+            spacedParams(top = 8, bottom = 8)
+        )
+        card.addView(
+            actionButton("Close Copilot session", false) {
+                closeCopilotSession()
+            }.apply {
+                isEnabled = accessToken != null && !isLoading
+            }
+        )
         return card
     }
 
@@ -676,6 +693,7 @@ class MainActivity : Activity() {
                     isLoading = false
                     statusError = null
                     taskDraft = ""
+                    copilotSessionStatus = "Instruction queued in the current Copilot session."
                     Toast.makeText(this, "Instruction sent to the Windows host.", Toast.LENGTH_SHORT)
                         .show()
                     render()
@@ -685,6 +703,45 @@ class MainActivity : Activity() {
                 showError(exception.message ?: "Could not send the Copilot task.")
             } catch (exception: JSONException) {
                 showError("The relay returned an invalid task response.")
+            } catch (exception: IllegalArgumentException) {
+                showError(exception.message ?: "The relay URL is invalid.")
+            }
+        }
+    }
+
+    private fun closeCopilotSession() {
+        val endpoint = relayUrl
+        val token = accessToken
+        if (endpoint.isNullOrBlank() || token.isNullOrBlank()) {
+            statusError = "Pair this device before closing a Copilot session."
+            render()
+            return
+        }
+
+        isLoading = true
+        render()
+        ioExecutor.execute {
+            try {
+                val closed = CommunicatorApi(endpoint, token).closeCopilotSession()
+                runOnUiThread {
+                    isLoading = false
+                    statusError = null
+                    copilotSessionStatus = if (closed) {
+                        "Copilot session closed. The next instruction starts a new session."
+                    } else {
+                        "No session was open. The next instruction starts a new session."
+                    }
+                    Toast.makeText(
+                        this,
+                        "Copilot session closed.",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    render()
+                }
+            } catch (exception: IOException) {
+                showError(exception.message ?: "Could not close the Copilot session.")
+            } catch (exception: JSONException) {
+                showError("The relay returned an invalid session response.")
             } catch (exception: IllegalArgumentException) {
                 showError(exception.message ?: "The relay URL is invalid.")
             }

@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
+import Database from "better-sqlite3";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { RelayStore } from "../dist/database.js";
@@ -114,11 +115,14 @@ test("pairs a phone once and processes a queued Copilot task", async (t) => {
     headers: authHeaders(host.hostToken)
   });
   assert.equal(next.status, 200);
-  assert.deepEqual((await next.json()).command, {
-    id: taskId,
-    kind: "copilot",
-    instruction: "Review the current project structure."
-  });
+  const command = (await next.json()).command;
+  assert.equal(command.id, taskId);
+  assert.equal(command.kind, "copilot");
+  assert.equal(command.instruction, "Review the current project structure.");
+  assert.match(
+    command.sessionId,
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+  );
 
   const result = await fetch(
     `${baseUrl}/v1/host/commands/${taskId}/result`,
@@ -142,6 +146,121 @@ test("pairs a phone once and processes a queued Copilot task", async (t) => {
   const snapshot = await inbox.json();
   assert.equal(snapshot.recentEvents[0].kind, "completed");
   assert.equal(snapshot.recentEvents[0].summary, "Copilot completed the task.");
+});
+
+test("reuses a mobile Copilot session until the phone closes it", async (t) => {
+  const { baseUrl } = await createFixture(t);
+  const host = await registerHost(baseUrl);
+  const phone = await pairPhone(baseUrl, host.pairingCode);
+
+  const submitTask = async (instruction) => {
+    const response = await fetch(`${baseUrl}/v1/mobile/tasks`, {
+      method: "POST",
+      headers: {
+        ...authHeaders(phone.accessToken),
+        "content-type": "application/json"
+      },
+      body: JSON.stringify({ instruction })
+    });
+    assert.equal(response.status, 202);
+    return response.json();
+  };
+  const claimTask = async (taskId) => {
+    const response = await fetch(`${baseUrl}/v1/host/commands/next`, {
+      headers: authHeaders(host.hostToken)
+    });
+    assert.equal(response.status, 200);
+    const command = (await response.json()).command;
+    assert.equal(command.id, taskId);
+    return command;
+  };
+
+  const firstTask = await submitTask("Inspect the project.");
+  const firstCommand = await claimTask(firstTask.taskId);
+  assert.match(
+    firstCommand.sessionId,
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+  );
+
+  const secondTask = await submitTask("Continue with the next step.");
+  const secondCommand = await claimTask(secondTask.taskId);
+  assert.equal(secondCommand.sessionId, firstCommand.sessionId);
+
+  const unauthenticatedClose = await fetch(
+    `${baseUrl}/v1/mobile/session/close`,
+    { method: "POST" }
+  );
+  assert.equal(unauthenticatedClose.status, 401);
+
+  const close = await fetch(`${baseUrl}/v1/mobile/session/close`, {
+    method: "POST",
+    headers: authHeaders(phone.accessToken)
+  });
+  assert.equal(close.status, 200);
+  assert.deepEqual(await close.json(), { closed: true });
+
+  const thirdTask = await submitTask("Start a fresh session.");
+  const thirdCommand = await claimTask(thirdTask.taskId);
+  assert.notEqual(thirdCommand.sessionId, firstCommand.sessionId);
+});
+
+test("adds the Copilot session column to an existing commands table", (t) => {
+  const dataDirectory = mkdtempSync(join(tmpdir(), "agentbridge-relay-migration-"));
+  const databasePath = join(dataDirectory, "relay.sqlite");
+  const legacyDatabase = new Database(databasePath);
+  legacyDatabase.exec(`
+    CREATE TABLE commands (
+      id TEXT PRIMARY KEY,
+      host_id TEXT NOT NULL,
+      mobile_device_id TEXT,
+      kind TEXT NOT NULL,
+      instruction TEXT,
+      status TEXT NOT NULL,
+      summary TEXT,
+      created_at TEXT NOT NULL,
+      started_at TEXT,
+      completed_at TEXT
+    );
+  `);
+  legacyDatabase.close();
+
+  const store = new RelayStore(databasePath);
+  t.after(() => {
+    store.close();
+    rmSync(dataDirectory, { recursive: true, force: true });
+  });
+
+  const createdAt = new Date().toISOString();
+  const expiresAt = new Date(Date.now() + 60_000).toISOString();
+  store.createHost("host-id", "host-token-hash", createdAt);
+  store.createPairingCode("host-id", "pairing-code-hash", expiresAt);
+  assert.deepEqual(
+    store.pairMobileDevice({
+      codeHash: "pairing-code-hash",
+      deviceId: "device-id",
+      tokenHash: "device-token-hash",
+      deviceName: "Test phone",
+      platform: "android",
+      createdAt
+    }),
+    { kind: "paired", hostId: "host-id" }
+  );
+
+  assert.equal(
+    store.createCommand({
+      id: "task-id",
+      hostId: "host-id",
+      mobileDeviceId: "device-id",
+      instruction: "Test migration",
+      newSessionId: "5b01b775-4a14-47c3-8c43-963e1df8b290",
+      createdAt
+    }),
+    "created"
+  );
+  assert.equal(
+    store.claimNextCommand("host-id", createdAt).sessionId,
+    "5b01b775-4a14-47c3-8c43-963e1df8b290"
+  );
 });
 
 test("returns a phone answer to the authenticated Windows host", async (t) => {

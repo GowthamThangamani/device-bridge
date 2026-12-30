@@ -18,11 +18,14 @@ the app is open.
    Android stores its token encrypted with Android Keystore. Pairing codes expire after ten minutes;
    one host can pair up to three phones.
 3. Select an approved workspace in the Windows app. It polls for phone requests and passes
-   instructions to Copilot CLI with `gpt-6-luna` and `max` reasoning effort.
-4. Copilot's final response is returned to the phone's recent activity along with the task status.
-5. Copilot can call the `request_mobile_input` MCP tool and wait up to 30 minutes for a phone
+   instructions to Copilot CLI with `gpt-6-luna` and `max` reasoning effort. Follow-up phone
+   instructions resume the same Copilot CLI session.
+4. The Android app keeps that session open until **Close Copilot session** is tapped. Tasks already
+   queued or running will finish; the next instruction starts a new session.
+5. Copilot's final response is returned to the phone's recent activity along with the task status.
+6. Copilot can call the `request_mobile_input` MCP tool and wait up to 30 minutes for a phone
    response. The `send_mobile_update` tool records completion or stuck updates.
-6. Screenshot requests capture all monitors only when explicitly requested. The relay stores the
+7. Screenshot requests capture all monitors only when explicitly requested. The relay stores the
    PNG for up to 24 hours; screenshots are limited to 25 MiB and can only be fetched by a paired
    phone for that host.
 
@@ -32,10 +35,11 @@ a workspace is not an OS sandbox.
 
 ## Components
 
-- `app/`: native Android client for pairing, task submission, questions and answers, activity,
-  screenshot requests, and screenshot viewing.
+- `app/`: native Android client for pairing, continuous Copilot sessions, questions and answers,
+  activity, screenshot requests, and screenshot viewing.
 - `windows/AgentBridge.Windows/`: WPF host for workspace selection, Copilot CLI, relay pairing,
-  polling, and screenshot upload.
+  polling, live logs, and screenshot upload. Click **View live log** for a dark, scrolling view of
+  host activity and Copilot output.
 - `relay/`: SQLite-backed REST relay and Streamable HTTP MCP server.
 - `scripts/run-copilot.ps1`: invokes the installed `copilot` command with the selected model and
   optional relay MCP configuration.

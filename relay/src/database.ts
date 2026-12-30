@@ -29,6 +29,7 @@ export interface ClaimedCommand {
   id: string;
   kind: "copilot" | "screenshot";
   instruction?: string;
+  sessionId?: string;
 }
 
 export interface ScreenshotRecord {
@@ -77,6 +78,7 @@ type CommandRow = {
   id: string;
   kind: "copilot" | "screenshot";
   instruction: string | null;
+  session_id: string | null;
 };
 type PairingCountRow = { count: number };
 
@@ -154,11 +156,17 @@ export class RelayStore {
         mobile_device_id TEXT REFERENCES mobile_devices(id) ON DELETE SET NULL,
         kind TEXT NOT NULL,
         instruction TEXT,
+        session_id TEXT,
         status TEXT NOT NULL,
         summary TEXT,
         created_at TEXT NOT NULL,
         started_at TEXT,
         completed_at TEXT
+      );
+      CREATE TABLE IF NOT EXISTS mobile_copilot_sessions (
+        mobile_device_id TEXT PRIMARY KEY REFERENCES mobile_devices(id) ON DELETE CASCADE,
+        session_id TEXT NOT NULL,
+        created_at TEXT NOT NULL
       );
       CREATE TABLE IF NOT EXISTS activity_events (
         id TEXT PRIMARY KEY,
@@ -188,6 +196,13 @@ export class RelayStore {
       CREATE INDEX IF NOT EXISTS ix_screenshots_expiry
         ON screenshots(expires_at);
     `);
+
+    const commandColumns = this.database.pragma("table_info(commands)") as Array<{
+      name: string;
+    }>;
+    if (!commandColumns.some((column) => column.name === "session_id")) {
+      this.database.exec("ALTER TABLE commands ADD COLUMN session_id TEXT");
+    }
 
     if (resolvedPath !== ":memory:") {
       chmodSync(resolvedPath, 0o600);
@@ -312,11 +327,19 @@ export class RelayStore {
     ).map((row) => row.push_token);
   }
 
+  closeCopilotSession(mobileDeviceId: string): boolean {
+    const result = this.database
+      .prepare("DELETE FROM mobile_copilot_sessions WHERE mobile_device_id = ?")
+      .run(mobileDeviceId);
+    return result.changes === 1;
+  }
+
   createCommand(input: {
     id: string;
     hostId: string;
     mobileDeviceId: string;
     instruction: string;
+    newSessionId: string;
     createdAt: string;
   }): "created" | "queue-full" {
     const transaction = this.database.transaction(() => {
@@ -326,17 +349,32 @@ export class RelayStore {
       );
       if ((pending?.count ?? 0) >= 5) return "queue-full";
 
+      const currentSession = this.getRow<{ session_id: string }>(
+        "SELECT session_id FROM mobile_copilot_sessions WHERE mobile_device_id = ?",
+        input.mobileDeviceId
+      );
+      const sessionId = currentSession?.session_id ?? input.newSessionId;
+      if (!currentSession) {
+        this.database
+          .prepare(
+            `INSERT INTO mobile_copilot_sessions (mobile_device_id, session_id, created_at)
+             VALUES (?, ?, ?)`
+          )
+          .run(input.mobileDeviceId, sessionId, input.createdAt);
+      }
+
       this.database
         .prepare(
           `INSERT INTO commands
-            (id, host_id, mobile_device_id, kind, instruction, status, created_at)
-           VALUES (?, ?, ?, 'copilot', ?, 'queued', ?)`
+            (id, host_id, mobile_device_id, kind, instruction, session_id, status, created_at)
+           VALUES (?, ?, ?, 'copilot', ?, ?, 'queued', ?)`
         )
         .run(
           input.id,
           input.hostId,
           input.mobileDeviceId,
           input.instruction,
+          sessionId,
           input.createdAt
         );
       return "created";
@@ -372,7 +410,7 @@ export class RelayStore {
   claimNextCommand(hostId: string, startedAt: string): ClaimedCommand | undefined {
     const transaction = this.database.transaction((): ClaimedCommand | undefined => {
       const command = this.getRow<CommandRow>(
-        "SELECT id, kind, instruction FROM commands WHERE host_id = ? AND status = 'queued' ORDER BY created_at LIMIT 1",
+        "SELECT id, kind, instruction, session_id FROM commands WHERE host_id = ? AND status = 'queued' ORDER BY created_at LIMIT 1",
         hostId
       );
       if (!command) return undefined;
@@ -385,7 +423,12 @@ export class RelayStore {
       if (updated.changes !== 1) return undefined;
       return command.kind === "screenshot"
         ? { id: command.id, kind: "screenshot" }
-        : { id: command.id, kind: "copilot", instruction: command.instruction ?? "" };
+        : {
+          id: command.id,
+          kind: "copilot",
+          instruction: command.instruction ?? "",
+          ...(command.session_id ? { sessionId: command.session_id } : {})
+        };
     });
     return transaction();
   }

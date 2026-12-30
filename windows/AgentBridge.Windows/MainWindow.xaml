@@ -177,6 +177,7 @@
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="Auto" />
                         <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="Auto" />
                         <ColumnDefinition Width="*" />
                     </Grid.ColumnDefinitions>
                     <Button x:Name="OpenCopilotButton"
@@ -189,8 +190,14 @@
                             Background="#E8EDFA"
                             Foreground="#3759C7"
                             Click="CaptureScreenshotButton_Click" />
+                    <Button x:Name="ViewLiveLogButton"
+                            Grid.Column="2"
+                            Content="View live log"
+                            Background="#E8EDFA"
+                            Foreground="#3759C7"
+                            Click="ViewLiveLogButton_Click" />
                     <TextBlock x:Name="ScreenshotStatusText"
-                               Grid.Column="2"
+                               Grid.Column="3"
                                VerticalAlignment="Center"
                                Margin="6,0,0,0"
                                Text="All monitors are captured only when explicitly requested."

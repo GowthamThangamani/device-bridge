@@ -213,18 +213,27 @@ export function createRelayApp(options: RelayAppOptions): express.Express {
     }
 
     const taskId = randomUUID();
+    const createdAt = new Date().toISOString();
     const result = store.createCommand({
       id: taskId,
       hostId: response.locals.hostId as string,
       mobileDeviceId: response.locals.deviceId as string,
       instruction: parsed.data.instruction,
-      createdAt: new Date().toISOString()
+      newSessionId: randomUUID(),
+      createdAt
     });
     if (result === "queue-full") {
       response.status(429).json({ message: "The Windows host has a full task queue." });
       return;
     }
     response.status(202).json({ taskId, status: "queued" });
+  });
+
+  app.post("/v1/mobile/session/close", mobileAuth(store), (_request, response) => {
+    const closed = store.closeCopilotSession(
+      response.locals.deviceId as string
+    );
+    response.json({ closed });
   });
 
   app.post(
