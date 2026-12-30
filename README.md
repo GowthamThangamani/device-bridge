@@ -1,8 +1,8 @@
-# Copilot Communicator
+# Device Bridge
 
-Copilot Communicator connects a native Android app to a Windows Copilot CLI host through an
-authenticated Node.js relay. The phone can submit Copilot instructions, request a desktop
-screenshot, and answer questions that Copilot sends through MCP.
+Device Bridge is a cross-device task relay. Its initial integration connects a native Android app
+to a Windows Copilot CLI host through an authenticated Node.js relay. The phone can submit tasks,
+request a desktop screenshot, and answer questions sent through MCP.
 
 The local app flows and relay API are implemented. A public relay deployment, Firebase project
 configuration, and physical-phone end-to-end test are still pending.
@@ -60,6 +60,16 @@ For production, keep the relay bound to localhost behind an HTTPS reverse proxy.
 `production`, configure `HOST`, `PORT`, and `DATA_DIR` for the service, and have the proxy forward
 the HTTPS protocol header. Keep the database and screenshot directory on persistent storage with
 restricted filesystem permissions.
+
+## Production relay deployment
+
+The reusable workflow at `.github/workflows/deploy-relay.yml` contains no deployment credentials.
+Call it from a private `workflow_dispatch` workflow that passes `VM_HOST`, `VM_USER`, and
+`VM_SSH_KEY` as secrets, plus a pinned relay-domain value and the target's pinned Ed25519 host
+public key. Pin both the reusable workflow reference and `source_ref` to the same reviewed public
+commit. The default mode only validates the target; select `deploy` to install the relay as an
+isolated systemd service with persistent data under `/var/lib/device-bridge` and HTTPS through
+Nginx/Certbot.
 
 ## Firebase push notifications
 
