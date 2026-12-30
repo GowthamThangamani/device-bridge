@@ -12,6 +12,10 @@ val uploadKeystorePath = providers.environmentVariable("DEVICE_BRIDGE_UPLOAD_KEY
 val uploadKeystorePassword = providers.environmentVariable("DEVICE_BRIDGE_UPLOAD_KEYSTORE_PASSWORD").orNull
 val uploadKeyAlias = providers.environmentVariable("DEVICE_BRIDGE_UPLOAD_KEY_ALIAS").orNull
 val uploadKeyPassword = providers.environmentVariable("DEVICE_BRIDGE_UPLOAD_KEY_PASSWORD").orNull
+val appVersionCode = providers.environmentVariable("DEVICE_BRIDGE_VERSION_CODE").orNull?.let { value ->
+    value.toIntOrNull()?.takeIf { it > 0 }
+        ?: throw GradleException("DEVICE_BRIDGE_VERSION_CODE must be a positive integer.")
+} ?: 1
 val releaseSigningValues = listOf(
     uploadKeystorePath,
     uploadKeystorePassword,
@@ -32,7 +36,7 @@ android {
         applicationId = "in.co.rithamic.devicebridge"
         minSdk = 26
         targetSdk = 37
-        versionCode = 1
+        versionCode = appVersionCode
         versionName = "0.1.0"
     }
 

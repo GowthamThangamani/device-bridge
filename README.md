@@ -128,7 +128,8 @@ repository and store CI values only in the private publishing environment.
 
 Create the app entry in Play Console, opt into Play App Signing, and upload the first signed AAB
 manually through the Console. After that initial upload, the private manual workflow can publish
-subsequent AABs to the internal-testing track. It expects these private environment secrets:
+subsequent AABs to the internal-testing track. The first bundle uses version code `1`; increase
+the version code for every later upload. The workflow expects these private environment secrets:
 `PLAY_SERVICE_ACCOUNT_JSON`, `ANDROID_UPLOAD_KEYSTORE_BASE64`,
 `ANDROID_UPLOAD_KEYSTORE_PASSWORD`, `ANDROID_UPLOAD_KEY_ALIAS`, and
 `ANDROID_UPLOAD_KEY_PASSWORD`.
