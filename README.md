@@ -4,8 +4,10 @@ Device Bridge is a cross-device task relay. Its initial integration connects a n
 to a Windows Copilot CLI host through an authenticated Node.js relay. The phone can submit tasks,
 request a desktop screenshot, and answer questions sent through MCP.
 
-The local app flows and relay API are implemented. A public relay deployment, Firebase project
-configuration, and physical-phone end-to-end test are still pending.
+The local app flows and relay API are implemented. The production relay is live at
+`https://relay.rithamic.co.in`, and its HTTPS health check passes. Physical-phone end-to-end testing
+remains pending. Firebase push notifications are not configured, so Android polls for updates while
+the app is open.
 
 ## How it works
 
@@ -67,9 +69,9 @@ The reusable workflow at `.github/workflows/deploy-relay.yml` contains no deploy
 Call it from a private `workflow_dispatch` workflow that passes `VM_HOST`, `VM_USER`, and
 `VM_SSH_KEY` as secrets, plus a pinned relay-domain value and the target's pinned Ed25519 host
 public key. Pin both the reusable workflow reference and `source_ref` to the same reviewed public
-commit. The default mode only validates the target; select `deploy` to install the relay as an
-isolated systemd service with persistent data under `/var/lib/device-bridge` and HTTPS through
-Nginx/Certbot.
+commit. A private repository provides the manual caller; run it in `validate` mode before selecting
+`deploy`. The relay currently serves `https://relay.rithamic.co.in` as an isolated systemd service
+with persistent data under `/var/lib/device-bridge` and HTTPS through Nginx/Certbot.
 
 ## Firebase push notifications
 
@@ -84,17 +86,38 @@ and polling. Background alerts will not be available.
 
 ## Install on a physical Android phone
 
-1. Enable Developer options and USB debugging on the phone, connect it to the PC, and approve the
-   USB debugging prompt.
-2. Confirm `adb devices -l` lists the phone with status `device`.
-3. Run `.\gradlew.bat installDebug` from the repository root and open **Copilot Communicator**.
-4. In the Windows host, enter the HTTPS relay URL, register the host, and copy the displayed
-   pairing code into the Android app.
-5. Choose the Windows workspace. The host must remain open and signed in to Copilot CLI to process
-   mobile requests.
+The app supports Android 8.0 (API 26) and later. From the repository root, build and lint the
+debug APK (no emulator is needed):
 
-The debug APK is written to `app/build/outputs/apk/debug/app-debug.apk`. A Firebase configuration
-is required only for background push, not for foreground polling or pairing.
+```powershell
+.\gradlew.bat --console=plain lintDebug assembleDebug
+```
+
+Enable Developer options and USB debugging on the phone, connect it to the PC, approve the USB
+debugging prompt, and confirm `adb devices -l` lists the phone with status `device`. Install the
+debug-signed APK with:
+
+```powershell
+adb install -r .\app\build\outputs\apk\debug\app-debug.apk
+```
+
+The APK is written to `app/build/outputs/apk/debug/app-debug.apk`. Start the Windows host from the
+repository root:
+
+```powershell
+dotnet run --project .\windows\AgentBridge.Windows\AgentBridge.Windows.csproj
+```
+
+In the Windows app, enter `https://relay.rithamic.co.in`, register the host, and copy its one-time
+pairing code. In **Copilot Communicator** on the phone, tap **Pair device**, enter that relay URL
+and code, then connect. Pairing codes expire after ten minutes. Keep the Windows host running and
+signed in to Copilot CLI, with a workspace selected.
+
+To test the round trip, send a harmless read-only task from the phone and confirm its completion
+appears in **Recent activity**. To test question-and-answer, ask Copilot to use
+`request_mobile_input` for a question and wait; answer it in the phone app and confirm Copilot
+resumes. Keep the phone app open during this test: background push alerts are unavailable until
+Firebase is configured.
 
 ## Public-repository hygiene
 
