@@ -17,7 +17,14 @@ param(
     [string]$McpConfig,
 
     [Parameter(Mandatory = $false)]
-    [string]$SessionId
+    [string]$SessionId,
+
+    [Parameter(Mandatory = $false)]
+    [ValidateNotNullOrEmpty()]
+    [string]$AttachmentPath,
+
+    [Parameter(Mandatory = $false)]
+    [switch]$DisableTools
 )
 
 $ErrorActionPreference = 'Stop'
@@ -34,9 +41,18 @@ $arguments = @(
 if ($SessionId) {
     $arguments += @('--session-id', $SessionId)
 }
+if ($AttachmentPath) {
+    if (-not (Test-Path -LiteralPath $AttachmentPath -PathType Leaf)) {
+        throw 'The Copilot attachment file does not exist.'
+    }
+    $arguments += @('--attachment', $AttachmentPath)
+}
 $arguments += @('--prompt', $Prompt)
 if ($McpConfig) {
     $arguments += @('--additional-mcp-config', "@$McpConfig")
+}
+if ($DisableTools) {
+    $arguments += '--available-tools'
 }
 
 & $copilot.Source @arguments

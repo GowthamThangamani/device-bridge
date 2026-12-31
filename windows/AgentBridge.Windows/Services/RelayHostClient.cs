@@ -22,6 +22,27 @@ public sealed record HostCommand(
     string? Instruction,
     string? SessionId = null);
 
+public sealed record PairedDeviceStatus(
+    string DeviceId,
+    string DeviceName,
+    string Platform,
+    bool Online,
+    DateTimeOffset? LastSeenAt);
+
+public sealed record RelayHostStatus(
+    IReadOnlyList<PairedDeviceStatus> MobileDevices);
+
+public sealed record HostQuestionChoice(string Id, string Label);
+
+public sealed record HostQuestionResponse(
+    string RequestId,
+    DateTimeOffset ExpiresAt);
+
+public sealed record HostQuestionStatus(
+    string Status,
+    string? Text,
+    string? ChoiceId);
+
 public sealed class RelayHostClient : IDisposable
 {
     private const int MaxScreenshotBytes = 25 * 1024 * 1024;
@@ -75,10 +96,14 @@ public sealed class RelayHostClient : IDisposable
     }
 
     public async Task<HostCommand?> GetNextCommandAsync(
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool screenshotsOnly = false)
     {
+        var path = screenshotsOnly
+            ? "v1/host/commands/next?screenshotOnly=true"
+            : "v1/host/commands/next";
         using var response = await _httpClient.GetAsync(
-            "v1/host/commands/next",
+            path,
             HttpCompletionOption.ResponseHeadersRead,
             cancellationToken);
         await EnsureSuccessAsync(response, cancellationToken);
@@ -105,6 +130,17 @@ public sealed class RelayHostClient : IDisposable
         return command;
     }
 
+    public async Task<RelayHostStatus> GetHostStatusAsync(
+        CancellationToken cancellationToken)
+    {
+        using var response = await _httpClient.GetAsync(
+            "v1/host/status",
+            HttpCompletionOption.ResponseHeadersRead,
+            cancellationToken);
+        await EnsureSuccessAsync(response, cancellationToken);
+        return await ReadJsonAsync<RelayHostStatus>(response, cancellationToken);
+    }
+
     public async Task SubmitCommandResultAsync(
         string commandId,
         string status,
@@ -117,6 +153,57 @@ public sealed class RelayHostClient : IDisposable
         using var content = new StringContent(payload, Encoding.UTF8, "application/json");
         using var response = await _httpClient.PostAsync(
             $"v1/host/commands/{Uri.EscapeDataString(commandId)}/result",
+            content,
+            cancellationToken);
+        await EnsureSuccessAsync(response, cancellationToken);
+    }
+
+    public async Task<HostQuestionResponse> CreateQuestionAsync(
+        string title,
+        string question,
+        IReadOnlyList<HostQuestionChoice> choices,
+        bool allowsFreeText,
+        int timeoutSeconds,
+        CancellationToken cancellationToken)
+    {
+        if (timeoutSeconds is < 30 or > 1800)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(timeoutSeconds),
+                "Mobile question timeouts must be between 30 and 1800 seconds.");
+        }
+
+        var payload = JsonSerializer.Serialize(
+            new { title, question, choices, allowsFreeText, timeoutSeconds },
+            JsonOptions);
+        using var content = new StringContent(payload, Encoding.UTF8, "application/json");
+        using var response = await _httpClient.PostAsync(
+            "v1/host/requests",
+            content,
+            cancellationToken);
+        await EnsureSuccessAsync(response, cancellationToken);
+        return await ReadJsonAsync<HostQuestionResponse>(response, cancellationToken);
+    }
+
+    public async Task<HostQuestionStatus> GetQuestionStatusAsync(
+        string requestId,
+        CancellationToken cancellationToken)
+    {
+        using var response = await _httpClient.GetAsync(
+            $"v1/host/requests/{Uri.EscapeDataString(requestId)}",
+            HttpCompletionOption.ResponseHeadersRead,
+            cancellationToken);
+        await EnsureSuccessAsync(response, cancellationToken);
+        return await ReadJsonAsync<HostQuestionStatus>(response, cancellationToken);
+    }
+
+    public async Task CancelQuestionAsync(
+        string requestId,
+        CancellationToken cancellationToken)
+    {
+        using var content = new StringContent("{}", Encoding.UTF8, "application/json");
+        using var response = await _httpClient.PostAsync(
+            $"v1/host/requests/{Uri.EscapeDataString(requestId)}/cancel",
             content,
             cancellationToken);
         await EnsureSuccessAsync(response, cancellationToken);

@@ -7,6 +7,13 @@ using System.Windows.Media.Imaging;
 
 namespace AgentBridge.Windows.Services;
 
+public sealed record DesktopCapture(
+    byte[] Png,
+    int VirtualScreenLeft,
+    int VirtualScreenTop,
+    int Width,
+    int Height);
+
 public static class DesktopScreenshot
 {
     private const int SmXVirtualScreen = 76;
@@ -16,7 +23,9 @@ public static class DesktopScreenshot
     private const uint SrcCopy = 0x00CC0020;
     private const uint CaptureBlt = 0x40000000;
 
-    public static byte[] Capture()
+    public static byte[] Capture() => CaptureWithBounds().Png;
+
+    public static DesktopCapture CaptureWithBounds()
     {
         var left = GetSystemMetrics(SmXVirtualScreen);
         var top = GetSystemMetrics(SmYVirtualScreen);
@@ -72,7 +81,7 @@ public static class DesktopScreenshot
             encoder.Frames.Add(BitmapFrame.Create(source));
             using var stream = new MemoryStream();
             encoder.Save(stream);
-            return stream.ToArray();
+            return new DesktopCapture(stream.ToArray(), left, top, width, height);
         }
         finally
         {

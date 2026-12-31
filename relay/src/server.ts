@@ -24,6 +24,8 @@ import { handleMcpRequest } from "./mcp.js";
 const PAIRING_CODE_TTL_MS = 10 * 60 * 1000;
 const MAX_SCREENSHOT_BYTES = 25 * 1024 * 1024;
 const SCREENSHOT_RETENTION_MS = 24 * 60 * 60 * 1000;
+const HOST_ONLINE_WINDOW_MS = 45_000;
+const MOBILE_ONLINE_WINDOW_MS = 90_000;
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
 const pairSchema = z.object({
@@ -38,7 +40,8 @@ const pushTokenSchema = z.object({
 }).strict();
 
 const taskSchema = z.object({
-  instruction: z.string().trim().min(1).max(20_000)
+  instruction: z.string().trim().min(1).max(20_000),
+  controlDesktop: z.boolean().default(false)
 }).strict();
 
 const answerSchema = z.union([
@@ -177,7 +180,13 @@ export function createRelayApp(options: RelayAppOptions): express.Express {
 
   app.get("/v1/mobile/inbox", mobileAuth(store), (_request, response) => {
     const hostId = response.locals.hostId as string;
+    const now = new Date();
+    const hostLastSeenAt = store.getHostLastSeenAt(hostId);
     response.json({
+      hostStatus: {
+        online: isRecentlySeen(hostLastSeenAt, now, HOST_ONLINE_WINDOW_MS),
+        lastSeenAt: hostLastSeenAt
+      },
       pendingRequests: store.getPendingQuestions(hostId, new Date().toISOString()),
       recentEvents: store.getRecentEvents(hostId)
     });
@@ -219,6 +228,7 @@ export function createRelayApp(options: RelayAppOptions): express.Express {
       hostId: response.locals.hostId as string,
       mobileDeviceId: response.locals.deviceId as string,
       instruction: parsed.data.instruction,
+      kind: parsed.data.controlDesktop ? "desktop" : "copilot",
       newSessionId: randomUUID(),
       createdAt
     });
@@ -287,10 +297,22 @@ export function createRelayApp(options: RelayAppOptions): express.Express {
     }
   );
 
-  app.get("/v1/host/commands/next", hostAuth(store), (_request, response) => {
+  app.get("/v1/host/status", hostAuth(store), (_request, response) => {
+    const now = new Date();
+    const mobileDevices = store.getMobileDevicePresence(
+      response.locals.hostId as string
+    ).map((device) => ({
+      ...device,
+      online: isRecentlySeen(device.lastSeenAt, now, MOBILE_ONLINE_WINDOW_MS)
+    }));
+    response.json({ mobileDevices });
+  });
+
+  app.get("/v1/host/commands/next", hostAuth(store), (request, response) => {
     const command = store.claimNextCommand(
       response.locals.hostId as string,
-      new Date().toISOString()
+      new Date().toISOString(),
+      request.query.screenshotOnly === "true"
     );
     response.json({ command: command ?? null });
   });
@@ -381,6 +403,18 @@ export function createRelayApp(options: RelayAppOptions): express.Express {
         return;
       }
       response.json(status);
+    }
+  );
+
+  app.post(
+    "/v1/host/requests/:requestId/cancel",
+    hostAuth(store),
+    (request, response) => {
+      const cancelled = store.cancelQuestion(
+        routeParam(request.params.requestId),
+        response.locals.hostId as string
+      );
+      response.json({ cancelled });
     }
   );
 
@@ -560,6 +594,7 @@ function hostAuth(store: RelayStore): RequestHandler {
       response.status(401).json({ message: "Host authorization required." });
       return;
     }
+    store.markHostSeen(hostId, new Date().toISOString());
     response.locals.hostId = hostId;
     next();
   };
@@ -575,10 +610,21 @@ function mobileAuth(store: RelayStore): RequestHandler {
       response.status(401).json({ message: "Mobile device authorization required." });
       return;
     }
+    store.markMobileDeviceSeen(device.id, new Date().toISOString());
     response.locals.hostId = device.hostId;
     response.locals.deviceId = device.id;
     next();
   };
+}
+
+function isRecentlySeen(
+  lastSeenAt: string | null,
+  now: Date,
+  windowMs: number
+): boolean {
+  if (!lastSeenAt) return false;
+  const timestamp = Date.parse(lastSeenAt);
+  return Number.isFinite(timestamp) && timestamp >= now.getTime() - windowMs;
 }
 
 function readBearerToken(request: Request): string | undefined {

@@ -35,6 +35,7 @@ import dev.agentbridge.android.data.CommunicatorApi
 import dev.agentbridge.android.data.InboxSnapshot
 import dev.agentbridge.android.data.PendingRequest
 import dev.agentbridge.android.data.PushTokenRegistration
+import dev.agentbridge.android.data.RelayApiException
 import dev.agentbridge.android.data.SecureTokenStore
 import com.google.firebase.FirebaseApp
 import com.google.firebase.messaging.FirebaseMessaging
@@ -57,6 +58,7 @@ class MainActivity : Activity() {
     private var inbox = InboxSnapshot(emptyList(), emptyList())
     private var isLoading = false
     private var statusError: String? = null
+    private var relayReachable: Boolean? = null
     private var pushStatus: String? = null
     private var pushTokenRequestInFlight = false
     private var requestedRequestId: String? = null
@@ -227,28 +229,71 @@ class MainActivity : Activity() {
 
     private fun buildConnectionCard(): View {
         val card = card()
-        val connected = accessToken != null
+        val paired = accessToken != null
         card.addView(
             label(
                 when {
-                    isLoading -> "Connecting…"
-                    statusError != null -> "Relay unavailable"
-                    connected -> "Device paired"
+                    !paired && isLoading -> "Connecting…"
+                    paired -> "Device paired"
                     else -> "Not connected"
                 },
                 17f,
-                if (statusError == null) COLOR_TEXT else COLOR_ERROR,
+                COLOR_TEXT,
                 bold = true
             ),
             spacedParams(bottom = 5)
         )
 
-        val detail = when {
-            statusError != null -> statusError!!
-            connected -> "Relay: ${relayUrl ?: "unknown"}"
-            else -> "Pair this phone with your Copilot CLI relay."
+        card.addView(
+            label(
+                if (paired) {
+                    "Relay: ${relayUrl ?: "unknown"}"
+                } else {
+                    "Pair this phone with your Copilot CLI relay."
+                },
+                14f,
+                COLOR_MUTED
+            )
+        )
+
+        if (paired) {
+            val relayStatus = when (relayReachable) {
+                true -> "Relay is reachable."
+                false -> "Relay is unavailable."
+                null -> "Checking relay connection…"
+            }
+            card.addView(
+                label(
+                    relayStatus,
+                    13f,
+                    if (relayReachable == false) COLOR_ERROR else COLOR_MUTED
+                ),
+                spacedParams(top = 8)
+            )
+
+            val hostStatus = inbox.hostStatus
+            val hostStatusText = when {
+                relayReachable == false ->
+                    "Windows host status cannot be checked while the relay is unavailable."
+                hostStatus == null ->
+                    if (relayReachable == true) {
+                        "Windows host status is unavailable; update the relay to enable it."
+                    } else {
+                        "Checking Windows host status…"
+                    }
+                hostStatus.online ->
+                    "Windows host is connected."
+                hostStatus.lastSeenAt != null ->
+                    "Windows host is offline. Last seen: ${hostStatus.lastSeenAt}"
+                else ->
+                    "Windows host has not connected yet."
+            }
+            card.addView(label(hostStatusText, 13f, COLOR_MUTED), spacedParams(top = 4))
         }
-        card.addView(label(detail, 14f, COLOR_MUTED))
+
+        statusError?.let {
+            card.addView(label(it, 13f, COLOR_ERROR), spacedParams(top = 8))
+        }
         pushStatus?.let {
             card.addView(label(it, 13f, COLOR_MUTED), spacedParams(top = 8))
         }
@@ -394,6 +439,21 @@ class MainActivity : Activity() {
             LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         )
         card.addView(commandActions)
+        card.addView(
+            label(
+                "Desktop control shares a screenshot with Copilot. Every mouse or keyboard action must be approved here before it runs.",
+                13f,
+                COLOR_MUTED
+            ),
+            spacedParams(top = 12, bottom = 6)
+        )
+        card.addView(
+            actionButton("Control Windows desktop", false) {
+                confirmDesktopTask(taskDraft)
+            }.apply {
+                isEnabled = accessToken != null && !isLoading
+            }
+        )
         card.addView(
             label(
                 copilotSessionStatus
@@ -593,15 +653,28 @@ class MainActivity : Activity() {
                 val result = CommunicatorApi(endpoint, token).getInbox()
                 runOnUiThread {
                     inbox = result
+                    relayReachable = true
                     statusError = null
                     isLoading = false
                     render()
                 }
             } catch (exception: IOException) {
+                runOnUiThread {
+                    relayReachable = exception is RelayApiException
+                    inbox = inbox.copy(hostStatus = null)
+                }
                 showError(exception.message ?: "Could not refresh the relay inbox.")
             } catch (exception: JSONException) {
+                runOnUiThread {
+                    relayReachable = true
+                    inbox = inbox.copy(hostStatus = null)
+                }
                 showError("The relay returned an invalid inbox response.")
             } catch (exception: IllegalArgumentException) {
+                runOnUiThread {
+                    relayReachable = false
+                    inbox = inbox.copy(hostStatus = null)
+                }
                 showError(exception.message ?: "The relay URL is invalid.")
             }
         }
@@ -668,7 +741,28 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun submitTask(instruction: String) {
+    private fun confirmDesktopTask(instruction: String) {
+        if (instruction.trim().isBlank()) {
+            statusError = "Enter an instruction for the Windows desktop task."
+            render()
+            return
+        }
+
+        AlertDialog.Builder(this)
+            .setTitle("Start a Windows desktop task?")
+            .setMessage(
+                "A screenshot of the current desktop will be sent to Copilot. " +
+                    "You will approve each proposed click, scroll, text entry, or key press here. " +
+                    "The Windows host must also have desktop control enabled. Do not approve typing passwords or secrets."
+            )
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Continue") { _, _ ->
+                submitTask(instruction, controlDesktop = true)
+            }
+            .show()
+    }
+
+    private fun submitTask(instruction: String, controlDesktop: Boolean = false) {
         val trimmedInstruction = instruction.trim()
         if (trimmedInstruction.isBlank()) {
             statusError = "Enter an instruction for Copilot."
@@ -688,13 +782,28 @@ class MainActivity : Activity() {
         render()
         ioExecutor.execute {
             try {
-                CommunicatorApi(endpoint, token).submitTask(trimmedInstruction)
+                CommunicatorApi(endpoint, token).submitTask(
+                    trimmedInstruction,
+                    controlDesktop
+                )
                 runOnUiThread {
                     isLoading = false
                     statusError = null
                     taskDraft = ""
-                    copilotSessionStatus = "Instruction queued in the current Copilot session."
-                    Toast.makeText(this, "Instruction sent to the Windows host.", Toast.LENGTH_SHORT)
+                    copilotSessionStatus = if (controlDesktop) {
+                        "Desktop task queued. Each proposed action will wait for your approval."
+                    } else {
+                        "Instruction queued in the current Copilot session."
+                    }
+                    Toast.makeText(
+                        this,
+                        if (controlDesktop) {
+                            "Desktop task sent to the Windows host."
+                        } else {
+                            "Instruction sent to the Windows host."
+                        },
+                        Toast.LENGTH_SHORT
+                    )
                         .show()
                     render()
                     refreshInbox()

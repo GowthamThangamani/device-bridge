@@ -27,7 +27,7 @@ export interface ActivityEvent {
 
 export interface ClaimedCommand {
   id: string;
-  kind: "copilot" | "screenshot";
+  kind: "copilot" | "desktop" | "screenshot";
   instruction?: string;
   sessionId?: string;
 }
@@ -39,8 +39,21 @@ export interface ScreenshotRecord {
   expiresAt: string;
 }
 
+export interface MobileDevicePresence {
+  deviceId: string;
+  deviceName: string;
+  platform: string;
+  lastSeenAt: string | null;
+}
+
 type HostRow = { id: string };
 type MobileRow = { id: string; host_id: string };
+type MobilePresenceRow = {
+  id: string;
+  device_name: string;
+  platform: string;
+  last_seen_at: string | null;
+};
 type PairingRow = { host_id: string; expires_at: string };
 type RequestRow = {
   id: string;
@@ -76,7 +89,7 @@ type ExpiredScreenshotRow = { id: string; file_name: string };
 type QueueCountRow = { count: number };
 type CommandRow = {
   id: string;
-  kind: "copilot" | "screenshot";
+  kind: "copilot" | "desktop" | "screenshot";
   instruction: string | null;
   session_id: string | null;
 };
@@ -119,7 +132,8 @@ export class RelayStore {
       CREATE TABLE IF NOT EXISTS hosts (
         id TEXT PRIMARY KEY,
         token_hash TEXT NOT NULL UNIQUE,
-        created_at TEXT NOT NULL
+        created_at TEXT NOT NULL,
+        last_seen_at TEXT
       );
       CREATE TABLE IF NOT EXISTS pairing_codes (
         code_hash TEXT PRIMARY KEY,
@@ -134,7 +148,8 @@ export class RelayStore {
         device_name TEXT NOT NULL,
         platform TEXT NOT NULL,
         push_token TEXT,
-        created_at TEXT NOT NULL
+        created_at TEXT NOT NULL,
+        last_seen_at TEXT
       );
       CREATE TABLE IF NOT EXISTS mobile_requests (
         id TEXT PRIMARY KEY,
@@ -204,6 +219,20 @@ export class RelayStore {
       this.database.exec("ALTER TABLE commands ADD COLUMN session_id TEXT");
     }
 
+    const hostColumns = this.database.pragma("table_info(hosts)") as Array<{
+      name: string;
+    }>;
+    if (!hostColumns.some((column) => column.name === "last_seen_at")) {
+      this.database.exec("ALTER TABLE hosts ADD COLUMN last_seen_at TEXT");
+    }
+
+    const mobileDeviceColumns = this.database.pragma("table_info(mobile_devices)") as Array<{
+      name: string;
+    }>;
+    if (!mobileDeviceColumns.some((column) => column.name === "last_seen_at")) {
+      this.database.exec("ALTER TABLE mobile_devices ADD COLUMN last_seen_at TEXT");
+    }
+
     if (resolvedPath !== ":memory:") {
       chmodSync(resolvedPath, 0o600);
     }
@@ -217,6 +246,38 @@ export class RelayStore {
     this.database
       .prepare("INSERT INTO hosts (id, token_hash, created_at) VALUES (?, ?, ?)")
       .run(id, tokenHash, createdAt);
+  }
+
+  markHostSeen(hostId: string, seenAt: string): void {
+    this.database
+      .prepare("UPDATE hosts SET last_seen_at = ? WHERE id = ?")
+      .run(seenAt, hostId);
+  }
+
+  markMobileDeviceSeen(deviceId: string, seenAt: string): void {
+    this.database
+      .prepare("UPDATE mobile_devices SET last_seen_at = ? WHERE id = ?")
+      .run(seenAt, deviceId);
+  }
+
+  getHostLastSeenAt(hostId: string): string | null {
+    return this.getRow<{ last_seen_at: string | null }>(
+      "SELECT last_seen_at FROM hosts WHERE id = ?",
+      hostId
+    )?.last_seen_at ?? null;
+  }
+
+  getMobileDevicePresence(hostId: string): MobileDevicePresence[] {
+    return this.getRows<MobilePresenceRow>(
+      `SELECT id, device_name, platform, last_seen_at
+       FROM mobile_devices WHERE host_id = ? ORDER BY created_at`,
+      hostId
+    ).map((device) => ({
+      deviceId: device.id,
+      deviceName: device.device_name,
+      platform: device.platform,
+      lastSeenAt: device.last_seen_at
+    }));
   }
 
   createPairingCode(hostId: string, codeHash: string, expiresAt: string): void {
@@ -339,6 +400,7 @@ export class RelayStore {
     hostId: string;
     mobileDeviceId: string;
     instruction: string;
+    kind?: "copilot" | "desktop";
     newSessionId: string;
     createdAt: string;
   }): "created" | "queue-full" {
@@ -367,12 +429,13 @@ export class RelayStore {
         .prepare(
           `INSERT INTO commands
             (id, host_id, mobile_device_id, kind, instruction, session_id, status, created_at)
-           VALUES (?, ?, ?, 'copilot', ?, ?, 'queued', ?)`
+           VALUES (?, ?, ?, ?, ?, ?, 'queued', ?)`
         )
         .run(
           input.id,
           input.hostId,
           input.mobileDeviceId,
+          input.kind ?? "copilot",
           input.instruction,
           sessionId,
           input.createdAt
@@ -407,11 +470,18 @@ export class RelayStore {
     return transaction();
   }
 
-  claimNextCommand(hostId: string, startedAt: string): ClaimedCommand | undefined {
+  claimNextCommand(
+    hostId: string,
+    startedAt: string,
+    screenshotsOnly = false
+  ): ClaimedCommand | undefined {
     const transaction = this.database.transaction((): ClaimedCommand | undefined => {
       const command = this.getRow<CommandRow>(
-        "SELECT id, kind, instruction, session_id FROM commands WHERE host_id = ? AND status = 'queued' ORDER BY created_at LIMIT 1",
-        hostId
+        `SELECT id, kind, instruction, session_id FROM commands
+         WHERE host_id = ? AND status = 'queued' AND (? = 0 OR kind = 'screenshot')
+         ORDER BY created_at LIMIT 1`,
+        hostId,
+        screenshotsOnly ? 1 : 0
       );
       if (!command) return undefined;
 
@@ -425,7 +495,7 @@ export class RelayStore {
         ? { id: command.id, kind: "screenshot" }
         : {
           id: command.id,
-          kind: "copilot",
+          kind: command.kind,
           instruction: command.instruction ?? "",
           ...(command.session_id ? { sessionId: command.session_id } : {})
         };
@@ -442,7 +512,7 @@ export class RelayStore {
     eventId: string;
   }): boolean {
     const transaction = this.database.transaction(() => {
-      const command = this.getRow<{ kind: "copilot" | "screenshot" }>(
+      const command = this.getRow<{ kind: "copilot" | "desktop" | "screenshot" }>(
         "SELECT kind FROM commands WHERE id = ? AND host_id = ? AND status = 'running'",
         input.id,
         input.hostId
@@ -609,12 +679,13 @@ export class RelayStore {
     return { status: row.status };
   }
 
-  cancelQuestion(requestId: string, hostId: string): void {
-    this.database
+  cancelQuestion(requestId: string, hostId: string): boolean {
+    const result = this.database
       .prepare(
         "UPDATE mobile_requests SET status = 'cancelled' WHERE id = ? AND host_id = ? AND status = 'pending'"
       )
       .run(requestId, hostId);
+    return result.changes === 1;
   }
 
   addEvent(input: {

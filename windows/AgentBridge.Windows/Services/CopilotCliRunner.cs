@@ -14,6 +14,7 @@ public sealed class CopilotCliRunner
     public const string ModelId = "gpt-6-luna";
     public const string ReasoningEffort = "max";
     public const int MaxMobileSummaryLength = 1000;
+    public const int MaxPromptLength = 20_000;
 
     public async Task<CopilotRunResult> RunPromptAsync(
         string workspace,
@@ -22,7 +23,9 @@ public sealed class CopilotCliRunner
         CancellationToken cancellationToken,
         string? relayUrl = null,
         string? hostToken = null,
-        string? sessionId = null)
+        string? sessionId = null,
+        string? attachmentPath = null,
+        bool disableTools = false)
     {
         if (!Directory.Exists(workspace))
         {
@@ -32,13 +35,19 @@ public sealed class CopilotCliRunner
         {
             throw new ArgumentException("Copilot prompt cannot be blank.", nameof(prompt));
         }
-        if (prompt.Length > 20_000)
+        if (prompt.Length > MaxPromptLength)
         {
-            throw new ArgumentException("Copilot prompt exceeds the 20,000 character limit.", nameof(prompt));
+            throw new ArgumentException(
+                $"Copilot prompt exceeds the {MaxPromptLength:N0} character limit.",
+                nameof(prompt));
         }
         if (sessionId is not null && !Guid.TryParseExact(sessionId, "D", out _))
         {
             throw new ArgumentException("Copilot session ID must be a UUID.", nameof(sessionId));
+        }
+        if (attachmentPath is not null && !File.Exists(attachmentPath))
+        {
+            throw new FileNotFoundException("The Copilot attachment file does not exist.", attachmentPath);
         }
 
         using var mcpConfig = CreateMcpConfigLease(relayUrl, hostToken);
@@ -71,6 +80,15 @@ public sealed class CopilotCliRunner
         {
             startInfo.ArgumentList.Add("-SessionId");
             startInfo.ArgumentList.Add(sessionId);
+        }
+        if (attachmentPath is not null)
+        {
+            startInfo.ArgumentList.Add("-AttachmentPath");
+            startInfo.ArgumentList.Add(attachmentPath);
+        }
+        if (disableTools)
+        {
+            startInfo.ArgumentList.Add("-DisableTools");
         }
         if (mcpConfig is not null)
         {

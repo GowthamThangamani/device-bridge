@@ -148,6 +148,31 @@ test("pairs a phone once and processes a queued Copilot task", async (t) => {
   assert.equal(snapshot.recentEvents[0].summary, "Copilot completed the task.");
 });
 
+test("reports recent host and phone activity", async (t) => {
+  const { baseUrl } = await createFixture(t);
+  const host = await registerHost(baseUrl);
+  const phone = await pairPhone(baseUrl, host.pairingCode);
+
+  const beforePhoneActivity = await fetch(`${baseUrl}/v1/host/status`, {
+    headers: authHeaders(host.hostToken)
+  });
+  const initialStatus = await beforePhoneActivity.json();
+  assert.equal(initialStatus.mobileDevices[0].online, false);
+  assert.equal(initialStatus.mobileDevices[0].lastSeenAt, null);
+
+  const inbox = await fetch(`${baseUrl}/v1/mobile/inbox`, {
+    headers: authHeaders(phone.accessToken)
+  });
+  assert.equal((await inbox.json()).hostStatus.online, true);
+
+  const afterPhoneActivity = await fetch(`${baseUrl}/v1/host/status`, {
+    headers: authHeaders(host.hostToken)
+  });
+  const updatedStatus = await afterPhoneActivity.json();
+  assert.equal(updatedStatus.mobileDevices[0].online, true);
+  assert.equal(updatedStatus.mobileDevices[0].deviceName, "Test phone");
+});
+
 test("reuses a mobile Copilot session until the phone closes it", async (t) => {
   const { baseUrl } = await createFixture(t);
   const host = await registerHost(baseUrl);
@@ -204,11 +229,67 @@ test("reuses a mobile Copilot session until the phone closes it", async (t) => {
   assert.notEqual(thirdCommand.sessionId, firstCommand.sessionId);
 });
 
-test("adds the Copilot session column to an existing commands table", (t) => {
+test("queues desktop-control tasks only when the phone explicitly requests them", async (t) => {
+  const { baseUrl } = await createFixture(t);
+  const host = await registerHost(baseUrl);
+  const phone = await pairPhone(baseUrl, host.pairingCode);
+
+  const submitTask = async (instruction, controlDesktop) => {
+    const response = await fetch(`${baseUrl}/v1/mobile/tasks`, {
+      method: "POST",
+      headers: {
+        ...authHeaders(phone.accessToken),
+        "content-type": "application/json"
+      },
+      body: JSON.stringify({ instruction, controlDesktop })
+    });
+    assert.equal(response.status, 202);
+    return response.json();
+  };
+  const claimTask = async () => {
+    const response = await fetch(`${baseUrl}/v1/host/commands/next`, {
+      headers: authHeaders(host.hostToken)
+    });
+    assert.equal(response.status, 200);
+    return (await response.json()).command;
+  };
+
+  const desktopTask = await submitTask("Open the calculator.", true);
+  const desktopCommand = await claimTask();
+  assert.equal(desktopCommand.id, desktopTask.taskId);
+  assert.equal(desktopCommand.kind, "desktop");
+  assert.equal(desktopCommand.instruction, "Open the calculator.");
+  assert.match(
+    desktopCommand.sessionId,
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+  );
+
+  const regularTask = await submitTask("Review a file.", false);
+  const regularCommand = await claimTask();
+  assert.equal(regularCommand.id, regularTask.taskId);
+  assert.equal(regularCommand.kind, "copilot");
+  assert.equal(regularCommand.sessionId, desktopCommand.sessionId);
+});
+
+test("adds status and session columns to existing relay tables", (t) => {
   const dataDirectory = mkdtempSync(join(tmpdir(), "agentbridge-relay-migration-"));
   const databasePath = join(dataDirectory, "relay.sqlite");
   const legacyDatabase = new Database(databasePath);
   legacyDatabase.exec(`
+    CREATE TABLE hosts (
+      id TEXT PRIMARY KEY,
+      token_hash TEXT NOT NULL UNIQUE,
+      created_at TEXT NOT NULL
+    );
+    CREATE TABLE mobile_devices (
+      id TEXT PRIMARY KEY,
+      host_id TEXT NOT NULL,
+      token_hash TEXT NOT NULL UNIQUE,
+      device_name TEXT NOT NULL,
+      platform TEXT NOT NULL,
+      push_token TEXT,
+      created_at TEXT NOT NULL
+    );
     CREATE TABLE commands (
       id TEXT PRIMARY KEY,
       host_id TEXT NOT NULL,
@@ -245,6 +326,10 @@ test("adds the Copilot session column to an existing commands table", (t) => {
     }),
     { kind: "paired", hostId: "host-id" }
   );
+  store.markHostSeen("host-id", createdAt);
+  store.markMobileDeviceSeen("device-id", createdAt);
+  assert.equal(store.getHostLastSeenAt("host-id"), createdAt);
+  assert.equal(store.getMobileDevicePresence("host-id")[0].lastSeenAt, createdAt);
 
   assert.equal(
     store.createCommand({
@@ -316,6 +401,63 @@ test("returns a phone answer to the authenticated Windows host", async (t) => {
   });
 });
 
+test("lets the authenticated Windows host cancel a pending mobile approval", async (t) => {
+  const { baseUrl } = await createFixture(t);
+  const host = await registerHost(baseUrl);
+  const phone = await pairPhone(baseUrl, host.pairingCode);
+
+  const created = await fetch(`${baseUrl}/v1/host/requests`, {
+    method: "POST",
+    headers: {
+      ...authHeaders(host.hostToken),
+      "content-type": "application/json"
+    },
+    body: JSON.stringify({
+      title: "Approve mouse click",
+      question: "Approve click at (100, 100)?",
+      choices: [{ id: "approve", label: "Approve" }],
+      allowsFreeText: false,
+      timeoutSeconds: 30
+    })
+  });
+  assert.equal(created.status, 201);
+  const { requestId } = await created.json();
+
+  const unauthorized = await fetch(
+    `${baseUrl}/v1/host/requests/${requestId}/cancel`,
+    { method: "POST" }
+  );
+  assert.equal(unauthorized.status, 401);
+
+  const cancelled = await fetch(
+    `${baseUrl}/v1/host/requests/${requestId}/cancel`,
+    {
+      method: "POST",
+      headers: authHeaders(host.hostToken)
+    }
+  );
+  assert.equal(cancelled.status, 200);
+  assert.deepEqual(await cancelled.json(), { cancelled: true });
+
+  const status = await fetch(`${baseUrl}/v1/host/requests/${requestId}`, {
+    headers: authHeaders(host.hostToken)
+  });
+  assert.deepEqual(await status.json(), { status: "cancelled" });
+
+  const answer = await fetch(
+    `${baseUrl}/v1/mobile/requests/${requestId}/answer`,
+    {
+      method: "POST",
+      headers: {
+        ...authHeaders(phone.accessToken),
+        "content-type": "application/json"
+      },
+      body: JSON.stringify({ choiceId: "approve" })
+    }
+  );
+  assert.equal(answer.status, 409);
+});
+
 test("keeps the MCP request open until the paired phone answers", async (t) => {
   const { baseUrl } = await createFixture(t);
   const host = await registerHost(baseUrl);
@@ -370,6 +512,40 @@ test("keeps the MCP request open until the paired phone answers", async (t) => {
   } finally {
     await client.close();
   }
+});
+
+test("host can claim screenshots without claiming queued Copilot tasks", async (t) => {
+  const { baseUrl } = await createFixture(t);
+  const host = await registerHost(baseUrl);
+  const phone = await pairPhone(baseUrl, host.pairingCode);
+
+  const task = await fetch(`${baseUrl}/v1/mobile/tasks`, {
+    method: "POST",
+    headers: {
+      ...authHeaders(phone.accessToken),
+      "content-type": "application/json"
+    },
+    body: JSON.stringify({ instruction: "Review the project." })
+  });
+  const { taskId } = await task.json();
+
+  const screenshot = await fetch(`${baseUrl}/v1/mobile/screenshots/request`, {
+    method: "POST",
+    headers: authHeaders(phone.accessToken)
+  });
+  const { commandId } = await screenshot.json();
+
+  const screenshotCommand = await fetch(
+    `${baseUrl}/v1/host/commands/next?screenshotOnly=true`,
+    { headers: authHeaders(host.hostToken) }
+  );
+  assert.equal((await screenshotCommand.json()).command.kind, "screenshot");
+
+  const copilotCommand = await fetch(`${baseUrl}/v1/host/commands/next`, {
+    headers: authHeaders(host.hostToken)
+  });
+  assert.equal((await copilotCommand.json()).command.id, taskId);
+  assert.notEqual(taskId, commandId);
 });
 
 test("authorizes screenshot retrieval by paired phone and enforces expiry", async (t) => {

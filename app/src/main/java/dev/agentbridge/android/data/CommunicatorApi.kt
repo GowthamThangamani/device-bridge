@@ -36,7 +36,13 @@ class CommunicatorApi(
         val response = execute("GET", "/v1/mobile/inbox")
         val pending = response.getJSONArray("pendingRequests").toPendingRequests()
         val recent = response.getJSONArray("recentEvents").toActivityEvents()
-        return InboxSnapshot(pending, recent)
+        val hostStatus = response.optJSONObject("hostStatus")?.let {
+            HostPresence(
+                online = it.getBoolean("online"),
+                lastSeenAt = it.optionalString("lastSeenAt")
+            )
+        }
+        return InboxSnapshot(pending, recent, hostStatus)
     }
 
     @Throws(IOException::class, JSONException::class)
@@ -60,8 +66,12 @@ class CommunicatorApi(
     }
 
     @Throws(IOException::class, JSONException::class)
-    fun submitTask(instruction: String): String {
-        val request = JSONObject().put("instruction", instruction)
+    fun submitTask(instruction: String, controlDesktop: Boolean = false): String {
+        val request = JSONObject()
+            .put("instruction", instruction)
+        if (controlDesktop) {
+            request.put("controlDesktop", true)
+        }
         return execute("POST", "/v1/mobile/tasks", request).requiredString("taskId")
     }
 

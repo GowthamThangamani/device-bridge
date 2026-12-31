@@ -22,9 +22,15 @@ data class ActivityEvent(
     val screenshotId: String? = null
 )
 
+data class HostPresence(
+    val online: Boolean,
+    val lastSeenAt: String?
+)
+
 data class InboxSnapshot(
     val pendingRequests: List<PendingRequest>,
-    val recentEvents: List<ActivityEvent>
+    val recentEvents: List<ActivityEvent>,
+    val hostStatus: HostPresence? = null
 )
 
 data class PairingResult(

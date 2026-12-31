@@ -69,6 +69,11 @@
                                    FontSize="17"
                                    FontWeight="SemiBold"
                                    Foreground="#202633" />
+                        <TextBlock x:Name="PairedPhoneStatusText"
+                                   Text="Phone status: not checked"
+                                   Margin="0,3,0,0"
+                                   FontSize="13"
+                                   Foreground="#66718A" />
                     </StackPanel>
                     <TextBlock x:Name="ModelProfileText"
                                Grid.Column="1"
@@ -170,6 +175,20 @@
                                     Content="Choose folder"
                                     Click="ChooseWorkspaceButton_Click" />
                         </Grid>
+                        <CheckBox x:Name="IncludeForegroundWindowMetadataCheckBox"
+                                  Margin="0,10,0,0"
+                                  IsChecked="True"
+                                  Content="Include the foreground window title and app name in Copilot requests (metadata only; no window text or screenshot)"
+                                  ToolTip="Captured only when a task starts and sent to Copilot as context."
+                                  Foreground="#66718A"
+                                  FontSize="13" />
+                        <CheckBox x:Name="EnableDesktopControlCheckBox"
+                                  Margin="0,10,0,0"
+                                  IsChecked="False"
+                                  Content="Enable phone-requested desktop control (sends screenshots to Copilot; approve every input action on Android)"
+                                  ToolTip="This opt-in resets when Device Bridge closes. Actions are limited to the current foreground window and require approval on your paired phone."
+                                  Foreground="#A52F3A"
+                                  FontSize="13" />
                     </StackPanel>
                 </Border>
 
@@ -257,7 +276,7 @@
 
         <TextBlock Grid.Row="2"
                    Margin="2,12,2,0"
-                   Text="Remote phone actions are limited to Copilot instructions and explicit desktop screenshots. Copilot keeps its normal CLI permissions."
+                   Text="Remote Copilot output streams to the live log. Window metadata capture is optional. Desktop control is off by default, captures screenshots only for an explicitly requested task, and requires Android approval before every click, typed text, key press, or scroll."
                    TextWrapping="Wrap"
                    FontSize="12"
                    Foreground="#66718A" />
