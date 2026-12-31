@@ -50,3 +50,25 @@ data class PairingResult(
     val accessToken: String,
     val deviceId: String
 )
+
+internal fun InboxSnapshot.hasSameVisibleContentAs(other: InboxSnapshot): Boolean =
+    pendingRequests == other.pendingRequests &&
+        recentEvents == other.recentEvents &&
+        hostStatus.hasSameVisibleContentAs(other.hostStatus) &&
+        activeTask.hasSameVisibleContentAs(other.activeTask)
+
+private fun HostPresence?.hasSameVisibleContentAs(other: HostPresence?): Boolean =
+    when {
+        this == null || other == null -> this == other
+        online != other.online -> false
+        online -> true
+        else -> lastSeenAt == other.lastSeenAt
+    }
+
+private fun ActiveTaskProgress?.hasSameVisibleContentAs(
+    other: ActiveTaskProgress?
+): Boolean =
+    when {
+        this == null || other == null -> this == other
+        else -> copy(updatedAt = other.updatedAt) == other
+    }

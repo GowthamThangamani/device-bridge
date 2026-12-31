@@ -38,6 +38,7 @@ import dev.agentbridge.android.data.PendingRequest
 import dev.agentbridge.android.data.PushTokenRegistration
 import dev.agentbridge.android.data.RelayApiException
 import dev.agentbridge.android.data.SecureTokenStore
+import dev.agentbridge.android.data.hasSameVisibleContentAs
 import com.google.firebase.FirebaseApp
 import com.google.firebase.messaging.FirebaseMessaging
 import org.json.JSONException
@@ -861,7 +862,10 @@ class MainActivity : Activity() {
                     val trackedTaskFinished =
                         submittedTaskId != null && result.activeTask == null
                     val shouldRender =
-                        result != inbox || relayReachable != true || statusError != null || trackedTaskFinished
+                        !result.hasSameVisibleContentAs(inbox) ||
+                            relayReachable != true ||
+                            statusError != null ||
+                            trackedTaskFinished
                     inbox = result
                     relayReachable = true
                     statusError = null
