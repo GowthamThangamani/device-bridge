@@ -33,7 +33,7 @@
                        FontSize="26"
                        FontWeight="SemiBold"
                        Foreground="#202633" />
-            <TextBlock Text="Visible, allowlisted controls for your Copilot CLI session."
+            <TextBlock Text="Copilot CLI for text tasks; OpenAI GPT-6 Luna for visual desktop control."
                        Margin="0,5,0,0"
                        FontSize="14"
                        Foreground="#66718A" />
@@ -78,7 +78,7 @@
                     <TextBlock x:Name="ModelProfileText"
                                Grid.Column="1"
                                VerticalAlignment="Center"
-                               Text="GPT-6 Luna · max for text tasks, medium for desktop steps"
+                               Text="GPT-6 Luna · CLI for text, direct API for desktop"
                                FontSize="13"
                                Foreground="#66718A" />
                 </Grid>

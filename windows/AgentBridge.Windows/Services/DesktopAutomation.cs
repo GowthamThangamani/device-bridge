@@ -52,14 +52,14 @@ public static class DesktopActionParser
         ArgumentNullException.ThrowIfNull(capture);
         if (output.Length == 0 || output.Length > MaxOutputLength)
         {
-            throw new InvalidDataException("Copilot returned an empty or oversized desktop action.");
+            throw new InvalidDataException("Luna returned an empty or oversized desktop action.");
         }
 
         using var document = JsonDocument.Parse(ExtractJson(output));
         var root = document.RootElement;
         if (root.ValueKind != JsonValueKind.Object)
         {
-            throw new InvalidDataException("Copilot's desktop action must be a JSON object.");
+            throw new InvalidDataException("Luna's desktop action must be a JSON object.");
         }
 
         var actionName = RequiredString(root, "action", 20).ToLowerInvariant();
@@ -72,7 +72,7 @@ public static class DesktopActionParser
             "scroll" => ParseScroll(root, capture, reason),
             "ask" => ParseQuestion(root),
             "done" => ParseCompletion(root),
-            _ => throw new InvalidDataException("Copilot returned an unsupported desktop action.")
+            _ => throw new InvalidDataException("Luna returned an unsupported desktop action.")
         };
     }
 
@@ -86,7 +86,7 @@ public static class DesktopActionParser
         var button = RequiredString(root, "button", 10).ToLowerInvariant();
         if (button is not ("left" or "right"))
         {
-            throw new InvalidDataException("Copilot requested an unsupported mouse button.");
+            throw new InvalidDataException("Luna requested an unsupported mouse button.");
         }
 
         return new DesktopAction(DesktopActionKind.Click, x, y, Button: button, Reason: reason);
@@ -99,7 +99,7 @@ public static class DesktopActionParser
         if (text.Length == 0 || text.Any(char.IsControl))
         {
             throw new InvalidDataException(
-                "Copilot's text action must contain 1-300 printable characters; use a separate key action for Enter.");
+                "Luna's text action must contain 1-300 printable characters; use a separate key action for Enter.");
         }
 
         return new DesktopAction(DesktopActionKind.Type, Text: text, Reason: reason);
@@ -114,7 +114,7 @@ public static class DesktopActionParser
             "ARROWUP" or "ARROWDOWN" or "ARROWLEFT" or "ARROWRIGHT" or
             "HOME" or "END" or "PAGEUP" or "PAGEDOWN" or "SPACE"))
         {
-            throw new InvalidDataException("Copilot requested a key that Device Bridge does not allow.");
+            throw new InvalidDataException("Luna requested a key that Device Bridge does not allow.");
         }
 
         return new DesktopAction(DesktopActionKind.Press, Key: key, Reason: reason);
@@ -130,7 +130,7 @@ public static class DesktopActionParser
         var delta = RequiredInt32(root, "delta");
         if (delta == 0 || delta < -MaxScrollDelta || delta > MaxScrollDelta)
         {
-            throw new InvalidDataException("Copilot requested an unsupported scroll distance.");
+            throw new InvalidDataException("Luna requested an unsupported scroll distance.");
         }
 
         return new DesktopAction(DesktopActionKind.Scroll, x, y, Delta: delta, Reason: reason);
@@ -158,7 +158,7 @@ public static class DesktopActionParser
         var y = RequiredInt32(root, "y");
         if (x < 0 || x >= capture.Width || y < 0 || y >= capture.Height)
         {
-            throw new InvalidDataException("Copilot's coordinates are outside the attached screenshot.");
+            throw new InvalidDataException("Luna's coordinates are outside the attached screenshot.");
         }
 
         return (x, y);
@@ -172,7 +172,7 @@ public static class DesktopActionParser
         {
             if (!allowed.Contains(property.Name) || !seen.Add(property.Name))
             {
-                throw new InvalidDataException("Copilot's desktop action contains unexpected JSON fields.");
+                throw new InvalidDataException("Luna's desktop action contains unexpected JSON fields.");
             }
         }
     }
@@ -184,7 +184,7 @@ public static class DesktopActionParser
             string.IsNullOrWhiteSpace(value.GetString()) ||
             value.GetString()!.Length > maximumLength)
         {
-            throw new InvalidDataException($"Copilot's desktop action is missing a valid '{name}' value.");
+            throw new InvalidDataException($"Luna's desktop action is missing a valid '{name}' value.");
         }
 
         return value.GetString()!;
@@ -199,7 +199,7 @@ public static class DesktopActionParser
         if (value.ValueKind != JsonValueKind.String ||
             (value.GetString()?.Length ?? 0) > maximumLength)
         {
-            throw new InvalidDataException($"Copilot's desktop action has an invalid '{name}' value.");
+            throw new InvalidDataException($"Luna's desktop action has an invalid '{name}' value.");
         }
 
         return value.GetString();
@@ -211,7 +211,7 @@ public static class DesktopActionParser
             value.ValueKind != JsonValueKind.Number ||
             !value.TryGetInt32(out var number))
         {
-            throw new InvalidDataException($"Copilot's desktop action is missing a valid '{name}' coordinate.");
+            throw new InvalidDataException($"Luna's desktop action is missing a valid '{name}' coordinate.");
         }
 
         return number;
@@ -228,13 +228,13 @@ public static class DesktopActionParser
         var firstLineEnd = trimmed.IndexOf('\n');
         if (firstLineEnd < 0 || !trimmed.EndsWith("```", StringComparison.Ordinal))
         {
-            throw new InvalidDataException("Copilot's desktop action has an incomplete JSON code fence.");
+            throw new InvalidDataException("Luna's desktop action has an incomplete JSON code fence.");
         }
 
         var language = trimmed[3..firstLineEnd].Trim();
         if (language.Length > 0 && !language.Equals("json", StringComparison.OrdinalIgnoreCase))
         {
-            throw new InvalidDataException("Copilot's desktop action was not a JSON code block.");
+            throw new InvalidDataException("Luna's desktop action was not a JSON code block.");
         }
 
         return trimmed[(firstLineEnd + 1)..^3].Trim();

@@ -13,7 +13,6 @@ public sealed class CopilotCliRunner
 {
     public const string ModelId = "gpt-6-luna";
     public const string ReasoningEffort = "max";
-    public const string DesktopReasoningEffort = "medium";
     public const int MaxMobileSummaryLength = 1000;
     public const int MaxPromptLength = 20_000;
 

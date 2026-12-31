@@ -1,13 +1,13 @@
 # Device Bridge
 
-Device Bridge is a cross-device task relay. Its initial integration connects a native Android app
-to a Windows Copilot CLI host through an authenticated Node.js relay. The phone can submit tasks,
-request a desktop screenshot, and answer questions sent through MCP.
+Device Bridge is a cross-device task relay. It connects a native Android app to a Windows host
+through an authenticated Node.js relay. Normal text and MCP tasks use Copilot CLI; visual desktop
+tasks use direct OpenAI Responses API calls with GPT-6 Luna.
 
 The local app flows and relay API are implemented. The production relay is live at
 `https://relay.rithamic.co.in`, and its HTTPS health check passes. Physical-phone end-to-end testing
-remains pending. Firebase push notifications are not configured, so Android polls for updates while
-the app is open.
+remains pending. The side-by-side debug Android build does not include Firebase client
+configuration, so it polls for updates while the app is open and does not receive background push.
 
 ## How it works
 
@@ -17,8 +17,8 @@ the app is open.
 2. In the Android app, scan that QR code to fill in the URL and code, or enter them manually.
    Android stores its token encrypted with Android Keystore. Pairing codes expire after ten minutes;
    one host can pair up to three phones.
-3. Select an approved workspace in the Windows app. It polls for phone requests and passes
-   instructions to Copilot CLI with `gpt-6-luna` and `max` reasoning effort. Follow-up phone
+3. The Windows host polls for phone requests. Normal text and MCP tasks use the selected approved
+   workspace and Copilot CLI with `gpt-6-luna` and `max` reasoning effort. Follow-up phone
    instructions resume the same Copilot CLI session.
 4. The Android app keeps that session open until **Close Copilot session** is tapped. Tasks already
    queued or running will finish; the next instruction starts a new session.
@@ -28,24 +28,42 @@ the app is open.
 7. Screenshot requests capture all monitors only when explicitly requested. The relay stores the
    PNG for up to 24 hours; screenshots are limited to 25 MiB and can only be fetched by a paired
    phone for that host.
+8. Desktop-control tasks send each fresh screenshot, the original task, and the latest action
+   outcome directly to OpenAI's Responses API using `gpt-6-luna` with low reasoning effort. The
+   host streams the plan, validates one action at a time, and retains phone approval, foreground
+   checks, and task-scoped Approve All.
 
-The mobile API accepts only Copilot instructions and screenshot requests. It has no arbitrary
-PowerShell or shell-command endpoint. Copilot's normal CLI permissions remain in effect; selecting
-a workspace is not an OS sandbox.
+The mobile API accepts text/MCP tasks, desktop-control tasks, and screenshot requests; it has no
+arbitrary PowerShell or shell-command endpoint. Desktop tasks send only validated, one-at-a-time
+input actions through the visible Windows session. Copilot CLI permissions remain in effect for
+text/MCP tasks, and neither the selected workspace nor desktop controls are an OS sandbox.
 
 ## Components
 
 - `app/`: native Android client for pairing, continuous Copilot sessions, questions and answers,
   activity, screenshot requests, and screenshot viewing.
 - `windows/AgentBridge.Windows/`: WPF host for workspace selection, Copilot CLI, relay pairing,
-  polling, live logs, and screenshot upload. Click **View live log** for a dark, scrolling view of
-  host activity and Copilot output.
+  polling, direct Luna desktop planning, live logs, and screenshot upload. Click **View live log**
+  for a dark, scrolling view of host activity and planner output.
 - `relay/`: SQLite-backed REST relay and Streamable HTTP MCP server.
 - `scripts/run-copilot.ps1`: invokes the installed `copilot` command with the selected model and
   optional relay MCP configuration.
 
-The Windows host requires PowerShell 7 (`pwsh.exe`) and the Copilot CLI on `PATH`. It uses
-PowerShell 7 to preserve multiword prompt arguments when invoking Copilot.
+The Windows host requires PowerShell 7 (`pwsh.exe`) and the Copilot CLI on `PATH` for text and MCP
+tasks. Desktop-control tasks use the OpenAI API directly and require `OPENAI_API_KEY` in the
+Windows host process environment. The API key is not stored by Device Bridge. Desktop task
+instructions, foreground metadata, previous outcomes, and screenshots are sent to OpenAI; ordinary
+screenshot requests remain on the relay path.
+
+To check API access without running a desktop task, set `OPENAI_API_KEY` in the Windows user
+environment, open a new PowerShell window, and run:
+
+```powershell
+.\scripts\test-openai-luna.ps1
+```
+
+This is a one-shot connectivity check only. The desktop-control loop makes its API requests
+in-process and does not launch a CLI subprocess.
 
 The host token is stored locally with Windows DPAPI. The MCP bearer configuration is written to a
 temporary file in the user's local application data directory while Copilot runs, then deleted
@@ -75,13 +93,10 @@ restricted filesystem permissions.
 
 ## Production relay deployment
 
-The reusable workflow at `.github/workflows/deploy-relay.yml` contains no deployment credentials.
-Call it from a private `workflow_dispatch` workflow that passes `VM_HOST`, `VM_USER`, and
-`VM_SSH_KEY` as secrets, plus a pinned relay-domain value and the target's pinned Ed25519 host
-public key. Pin both the reusable workflow reference and `source_ref` to the same reviewed public
-commit. A private repository provides the manual caller; run it in `validate` mode before selecting
-`deploy`. The relay currently serves `https://relay.rithamic.co.in` as an isolated systemd service
-with persistent data under `/var/lib/device-bridge` and HTTPS through Nginx/Certbot.
+Production relay deployment is managed from the private `Rithamic/deployments` repository. Use its
+Device Bridge relay workflow and follow its deployment skill; run validation before deployment and
+deploy only after explicit approval. The relay serves `https://relay.rithamic.co.in` as an isolated
+systemd service with persistent data under `/var/lib/device-bridge` and HTTPS through Nginx/Certbot.
 
 ## Firebase push notifications
 
@@ -125,9 +140,10 @@ dotnet run --project .\windows\AgentBridge.Windows\AgentBridge.Windows.csproj
 ```
 
 In the Windows app, enter `https://relay.rithamic.co.in`, register the host, and copy its one-time
-pairing code. In **Device Bridge** on the phone, tap **Pair device**, enter that relay URL
-and code, then connect. Pairing codes expire after ten minutes. Keep the Windows host running and
-signed in to Copilot CLI, with a workspace selected.
+pairing code. In **Device Bridge** on the phone, tap **Pair device**, enter that relay URL and code,
+then connect. Pairing codes expire after ten minutes. Keep the Windows host running. Text/MCP
+tasks require an approved workspace and Copilot CLI; desktop-control tasks require desktop control
+enabled in the host and `OPENAI_API_KEY`.
 
 To test the round trip, send a harmless read-only task from the phone and confirm its completion
 appears in **Recent activity**. To test question-and-answer, ask Copilot to use
