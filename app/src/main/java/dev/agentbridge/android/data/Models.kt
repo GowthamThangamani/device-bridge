@@ -22,6 +22,18 @@ data class ActivityEvent(
     val screenshotId: String? = null
 )
 
+data class ActiveTaskProgress(
+    val id: String,
+    val kind: String,
+    val status: String,
+    val phase: String,
+    val message: String,
+    val output: String,
+    val actions: List<String>,
+    val createdAt: String,
+    val updatedAt: String
+)
+
 data class HostPresence(
     val online: Boolean,
     val lastSeenAt: String?
@@ -30,7 +42,8 @@ data class HostPresence(
 data class InboxSnapshot(
     val pendingRequests: List<PendingRequest>,
     val recentEvents: List<ActivityEvent>,
-    val hostStatus: HostPresence? = null
+    val hostStatus: HostPresence? = null,
+    val activeTask: ActiveTaskProgress? = null
 )
 
 data class PairingResult(

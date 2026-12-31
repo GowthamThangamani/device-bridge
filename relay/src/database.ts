@@ -25,6 +25,18 @@ export interface ActivityEvent {
   screenshotId?: string;
 }
 
+export interface ActiveTaskProgress {
+  id: string;
+  kind: "copilot" | "desktop";
+  status: "queued" | "running";
+  phase: string;
+  message: string;
+  output: string;
+  actions: string[];
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface ClaimedCommand {
   id: string;
   kind: "copilot" | "desktop" | "screenshot";
@@ -92,6 +104,17 @@ type CommandRow = {
   kind: "copilot" | "desktop" | "screenshot";
   instruction: string | null;
   session_id: string | null;
+};
+type ActiveTaskProgressRow = {
+  id: string;
+  kind: "copilot" | "desktop";
+  status: "queued" | "running";
+  phase: string | null;
+  message: string | null;
+  output: string | null;
+  actions_json: string | null;
+  created_at: string;
+  updated_at: string | null;
 };
 type PairingCountRow = { count: number };
 
@@ -176,7 +199,20 @@ export class RelayStore {
         summary TEXT,
         created_at TEXT NOT NULL,
         started_at TEXT,
-        completed_at TEXT
+        completed_at TEXT,
+        cancel_requested INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE TABLE IF NOT EXISTS command_progress (
+        command_id TEXT PRIMARY KEY REFERENCES commands(id) ON DELETE CASCADE,
+        phase TEXT NOT NULL,
+        message TEXT NOT NULL,
+        output TEXT NOT NULL DEFAULT '',
+        actions_json TEXT NOT NULL DEFAULT '[]',
+        updated_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS mobile_activity_cursors (
+        mobile_device_id TEXT PRIMARY KEY REFERENCES mobile_devices(id) ON DELETE CASCADE,
+        cleared_at TEXT NOT NULL
       );
       CREATE TABLE IF NOT EXISTS mobile_copilot_sessions (
         mobile_device_id TEXT PRIMARY KEY REFERENCES mobile_devices(id) ON DELETE CASCADE,
@@ -217,6 +253,20 @@ export class RelayStore {
     }>;
     if (!commandColumns.some((column) => column.name === "session_id")) {
       this.database.exec("ALTER TABLE commands ADD COLUMN session_id TEXT");
+    }
+    if (!commandColumns.some((column) => column.name === "cancel_requested")) {
+      this.database.exec(
+        "ALTER TABLE commands ADD COLUMN cancel_requested INTEGER NOT NULL DEFAULT 0"
+      );
+    }
+
+    const progressColumns = this.database.pragma("table_info(command_progress)") as Array<{
+      name: string;
+    }>;
+    if (!progressColumns.some((column) => column.name === "actions_json")) {
+      this.database.exec(
+        "ALTER TABLE command_progress ADD COLUMN actions_json TEXT NOT NULL DEFAULT '[]'"
+      );
     }
 
     const hostColumns = this.database.pragma("table_info(hosts)") as Array<{
@@ -425,6 +475,7 @@ export class RelayStore {
           .run(input.mobileDeviceId, sessionId, input.createdAt);
       }
 
+      const kind = input.kind ?? "copilot";
       this.database
         .prepare(
           `INSERT INTO commands
@@ -435,11 +486,18 @@ export class RelayStore {
           input.id,
           input.hostId,
           input.mobileDeviceId,
-          input.kind ?? "copilot",
+          kind,
           input.instruction,
           sessionId,
           input.createdAt
         );
+      this.database
+        .prepare(
+          `INSERT INTO command_progress
+            (command_id, phase, message, output, actions_json, updated_at)
+           VALUES (?, 'queued', 'Waiting for the Windows host to start this task.', 'Task queued.', '[]', ?)`
+        )
+        .run(input.id, input.createdAt);
       return "created";
     });
     return transaction();
@@ -491,6 +549,15 @@ export class RelayStore {
         )
         .run(startedAt, command.id, hostId);
       if (updated.changes !== 1) return undefined;
+      if (command.kind !== "screenshot") {
+        this.database
+          .prepare(
+            `UPDATE command_progress
+               SET phase = 'starting', message = 'Windows accepted the task.', updated_at = ?
+             WHERE command_id = ?`
+          )
+          .run(startedAt, command.id);
+      }
       return command.kind === "screenshot"
         ? { id: command.id, kind: "screenshot" }
         : {
@@ -501,6 +568,64 @@ export class RelayStore {
         };
     });
     return transaction();
+  }
+
+  updateCommandProgress(input: {
+    id: string;
+    hostId: string;
+    phase: string;
+    message: string;
+    output: string;
+    actions: string[];
+    updatedAt: string;
+  }): { updated: boolean; cancelRequested: boolean } {
+    const transaction = this.database.transaction(() => {
+      const command = this.getRow<{ id: string; cancel_requested: number }>(
+        `SELECT id, cancel_requested FROM commands
+         WHERE id = ? AND host_id = ? AND status = 'running' AND kind IN ('copilot', 'desktop')`,
+        input.id,
+        input.hostId
+      );
+      if (!command) return { updated: false, cancelRequested: false };
+
+      this.database
+        .prepare(
+          `INSERT INTO command_progress
+            (command_id, phase, message, output, actions_json, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?)
+           ON CONFLICT(command_id) DO UPDATE SET
+             phase = excluded.phase,
+             message = excluded.message,
+             output = excluded.output,
+             actions_json = excluded.actions_json,
+             updated_at = excluded.updated_at`
+        )
+        .run(
+          input.id,
+          input.phase,
+          input.message,
+          input.output,
+          JSON.stringify(input.actions),
+          input.updatedAt
+        );
+      return { updated: true, cancelRequested: command.cancel_requested === 1 };
+    });
+    return transaction();
+  }
+
+  requestCommandCancellation(input: {
+    id: string;
+    hostId: string;
+    mobileDeviceId: string;
+  }): boolean {
+    const result = this.database
+      .prepare(
+        `UPDATE commands SET cancel_requested = 1
+         WHERE id = ? AND host_id = ? AND mobile_device_id = ?
+           AND kind IN ('copilot', 'desktop') AND status IN ('queued', 'running')`
+      )
+      .run(input.id, input.hostId, input.mobileDeviceId);
+    return result.changes === 1;
   }
 
   finishCommand(input: {
@@ -810,12 +935,32 @@ export class RelayStore {
     return transaction();
   }
 
-  getRecentEvents(hostId: string, limit = 30): ActivityEvent[] {
+  clearRecentEvents(mobileDeviceId: string, clearedAt: string): void {
+    this.database
+      .prepare(
+        `INSERT INTO mobile_activity_cursors (mobile_device_id, cleared_at)
+         VALUES (?, ?)
+         ON CONFLICT(mobile_device_id) DO UPDATE SET cleared_at = excluded.cleared_at`
+      )
+      .run(mobileDeviceId, clearedAt);
+  }
+
+  getRecentEvents(
+    hostId: string,
+    mobileDeviceId: string,
+    limit = 30
+  ): ActivityEvent[] {
     return this.getRows<EventRow>(
       `SELECT id, title, summary, created_at, kind, screenshot_id
-       FROM activity_events WHERE host_id = ?
+       FROM activity_events
+       WHERE host_id = ?
+         AND created_at > COALESCE(
+           (SELECT cleared_at FROM mobile_activity_cursors WHERE mobile_device_id = ?),
+           ''
+         )
        ORDER BY created_at DESC LIMIT ?`,
       hostId,
+      mobileDeviceId,
       limit
     ).map((event) => {
         return {
@@ -827,6 +972,39 @@ export class RelayStore {
           screenshotId: event.screenshot_id ?? undefined
         };
     });
+  }
+
+  getActiveTaskProgress(
+    hostId: string,
+    mobileDeviceId: string
+  ): ActiveTaskProgress | undefined {
+    const row = this.getRow<ActiveTaskProgressRow>(
+      `SELECT c.id, c.kind, c.status, p.phase, p.message, p.output,
+              p.actions_json, c.created_at, p.updated_at
+       FROM commands c
+       LEFT JOIN command_progress p ON p.command_id = c.id
+       WHERE c.host_id = ?
+         AND c.mobile_device_id = ?
+         AND c.kind IN ('copilot', 'desktop')
+         AND c.status IN ('queued', 'running')
+       ORDER BY c.created_at DESC
+       LIMIT 1`,
+      hostId,
+      mobileDeviceId
+    );
+    if (!row) return undefined;
+
+    return {
+      id: row.id,
+      kind: row.kind,
+      status: row.status,
+      phase: row.phase ?? row.status,
+      message: row.message ?? "Waiting for the Windows host.",
+      output: row.output ?? "",
+      actions: row.actions_json ? JSON.parse(row.actions_json) as string[] : [],
+      createdAt: row.created_at,
+      updatedAt: row.updated_at ?? row.created_at
+    };
   }
 
   private getRow<T>(sql: string, ...params: unknown[]): T | undefined {

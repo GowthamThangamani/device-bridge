@@ -30,6 +30,7 @@ import android.widget.Toast
 import com.google.mlkit.vision.barcode.common.Barcode
 import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions
 import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
+import dev.agentbridge.android.data.ActiveTaskProgress
 import dev.agentbridge.android.data.ActivityEvent
 import dev.agentbridge.android.data.CommunicatorApi
 import dev.agentbridge.android.data.InboxSnapshot
@@ -61,15 +62,19 @@ class MainActivity : Activity() {
     private var relayReachable: Boolean? = null
     private var pushStatus: String? = null
     private var pushTokenRequestInFlight = false
+    private var isActivityResumed = false
+    private var isRefreshingInbox = false
     private var requestedRequestId: String? = null
+    private var submittedTaskId: String? = null
+    private var stopRequestedTaskId: String? = null
     private var taskDraft = ""
     private var copilotSessionStatus: String? = null
+    private var contentScrollView: ScrollView? = null
 
     private val pollRunnable = object : Runnable {
         override fun run() {
             if (accessToken != null) {
                 refreshInbox()
-                mainHandler.postDelayed(this, POLL_INTERVAL_MS)
             }
         }
     }
@@ -93,11 +98,12 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        isActivityResumed = true
         mainHandler.removeCallbacks(pollRunnable)
         if (accessToken != null) {
             refreshInbox()
             registerForPush()
-            mainHandler.postDelayed(pollRunnable, POLL_INTERVAL_MS)
+            scheduleNextInboxPoll()
         }
     }
 
@@ -106,6 +112,7 @@ class MainActivity : Activity() {
         setIntent(intent)
         requestedRequestId = intent.getStringExtra(EXTRA_REQUEST_ID)
         refreshInbox()
+        scheduleNextInboxPoll()
     }
 
     @Deprecated("Use the platform permission flow while this app stays dependency-light.")
@@ -126,8 +133,20 @@ class MainActivity : Activity() {
     }
 
     override fun onPause() {
+        isActivityResumed = false
         mainHandler.removeCallbacks(pollRunnable)
         super.onPause()
+    }
+
+    private fun scheduleNextInboxPoll() {
+        mainHandler.removeCallbacks(pollRunnable)
+        if (!isActivityResumed || accessToken == null) return
+
+        val hasLiveWork = submittedTaskId != null ||
+            inbox.activeTask != null ||
+            inbox.pendingRequests.isNotEmpty()
+        val delay = if (hasLiveWork) ACTIVE_POLL_INTERVAL_MS else IDLE_POLL_INTERVAL_MS
+        mainHandler.postDelayed(pollRunnable, delay)
     }
 
     override fun onDestroy() {
@@ -136,6 +155,7 @@ class MainActivity : Activity() {
     }
 
     private fun render() {
+        val previousScrollY = contentScrollView?.scrollY ?: 0
         val scrollView = ScrollView(this).apply {
             setBackgroundColor(COLOR_BACKGROUND)
             isFillViewport = true
@@ -184,6 +204,17 @@ class MainActivity : Activity() {
         )
         content.addView(buildTaskCard(), spacedParams(bottom = 24))
 
+        inbox.activeTask?.let { activeTask ->
+            content.addView(
+                label("Live task", 20f, COLOR_TEXT, bold = true),
+                spacedParams(bottom = 10)
+            )
+            content.addView(
+                buildActiveTaskCard(activeTask),
+                spacedParams(bottom = 24)
+            )
+        }
+
         content.addView(
             label("Needs your response", 20f, COLOR_TEXT, bold = true),
             spacedParams(bottom = 10)
@@ -208,10 +239,20 @@ class MainActivity : Activity() {
             }
         }
 
-        content.addView(
+        val activityHeader = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        activityHeader.addView(
             label("Recent activity", 20f, COLOR_TEXT, bold = true),
-            spacedParams(bottom = 10, top = 10)
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         )
+        if (inbox.recentEvents.isNotEmpty()) {
+            activityHeader.addView(
+                actionButton("Clear", false) { confirmClearRecentActivity() }
+            )
+        }
+        content.addView(activityHeader, spacedParams(bottom = 10, top = 10))
         if (inbox.recentEvents.isEmpty()) {
             content.addView(
                 informationCard("Job completion updates will appear here."),
@@ -225,6 +266,10 @@ class MainActivity : Activity() {
 
         scrollView.addView(content)
         setContentView(scrollView)
+        contentScrollView = scrollView
+        if (previousScrollY > 0) {
+            scrollView.post { scrollView.scrollTo(0, previousScrollY) }
+        }
     }
 
     private fun buildConnectionCard(): View {
@@ -366,6 +411,164 @@ class MainActivity : Activity() {
         return card
     }
 
+    private fun buildActiveTaskCard(task: ActiveTaskProgress): View {
+        val card = card()
+        val taskName = if (task.kind == "desktop") "Windows desktop control" else "Copilot task"
+        card.addView(
+            label(
+                "$taskName · ${formatTaskPhase(task.status, task.phase)}",
+                17f,
+                COLOR_TEXT,
+                bold = true
+            ),
+            spacedParams(bottom = 8)
+        )
+        card.addView(label(task.message, 14f, COLOR_MUTED), spacedParams(bottom = 8))
+
+        task.actions.forEach { action ->
+            card.addView(
+                label("• $action", 13f, COLOR_MUTED),
+                spacedParams(top = 4)
+            )
+        }
+
+        val outputText = task.output.ifBlank {
+            "Copilot output will appear here as it streams."
+        }
+        val outputView = TextView(this).apply {
+            text = outputText
+            textSize = 12f
+            setTextColor(Color.WHITE)
+            typeface = Typeface.MONOSPACE
+            setTextIsSelectable(true)
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+            background = roundedBackground(
+                Color.rgb(32, 38, 51),
+                Color.rgb(32, 38, 51),
+                10
+            )
+        }
+        card.addView(outputView, spacedParams(top = 10, bottom = 8))
+
+        if (task.status == "queued" || task.status == "running") {
+            val stopRequested = stopRequestedTaskId == task.id
+            card.addView(
+                actionButton(if (stopRequested) "Stop requested" else "Stop task", false) {
+                    if (!stopRequested) confirmStopTask(task.id)
+                }.apply {
+                    isEnabled = !isLoading && !stopRequested
+                },
+                spacedParams(top = 6)
+            )
+        }
+        return card
+    }
+
+    private fun formatTaskPhase(status: String, phase: String): String {
+        if (status == "queued") return "queued"
+        return when (phase) {
+            "starting" -> "starting"
+            "capturing" -> "capturing screen"
+            "planning" -> "Copilot is thinking"
+            "waiting_for_approval" -> "waiting for your approval"
+            "executing" -> "performing action"
+            "verifying" -> "checking result"
+            "uploading" -> "sending final screenshot"
+            "cancelling" -> "stopping"
+            "completed" -> "completed"
+            "failed" -> "stopped"
+            else -> phase.replace('_', ' ')
+        }
+    }
+
+    private fun confirmStopTask(taskId: String) {
+        AlertDialog.Builder(this)
+            .setTitle("Stop this task?")
+            .setMessage(
+                "The Windows host will stop the current Copilot task. Any approved-all mode applies only to this task and will end when it stops."
+            )
+            .setNegativeButton("Keep running", null)
+            .setPositiveButton("Stop task") { _, _ ->
+                stopTask(taskId)
+            }
+            .show()
+    }
+
+    private fun stopTask(taskId: String) {
+        val endpoint = relayUrl
+        val token = accessToken
+        if (endpoint.isNullOrBlank() || token.isNullOrBlank()) {
+            statusError = "Pair this phone with the Windows host before stopping a task."
+            render()
+            return
+        }
+
+        isLoading = true
+        render()
+        ioExecutor.execute {
+            try {
+                CommunicatorApi(endpoint, token).cancelTask(taskId)
+                runOnUiThread {
+                    isLoading = false
+                    statusError = null
+                    stopRequestedTaskId = taskId
+                    copilotSessionStatus = "Stop requested. The Windows host is stopping the task."
+                    render()
+                    refreshInbox()
+                }
+            } catch (exception: IOException) {
+                showError(exception.message ?: "Could not stop the task.")
+            } catch (exception: JSONException) {
+                showError("The relay returned an invalid stop-task response.")
+            } catch (exception: IllegalArgumentException) {
+                showError(exception.message ?: "The relay URL is invalid.")
+            }
+        }
+    }
+
+    private fun confirmClearRecentActivity() {
+        AlertDialog.Builder(this)
+            .setTitle("Clear recent activity?")
+            .setMessage(
+                "This hides recent activity on this phone only. It does not delete screenshots from the relay."
+            )
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Clear") { _, _ ->
+                clearRecentActivity()
+            }
+            .show()
+    }
+
+    private fun clearRecentActivity() {
+        val endpoint = relayUrl
+        val token = accessToken
+        if (endpoint.isNullOrBlank() || token.isNullOrBlank()) {
+            statusError = "Pair this phone before clearing recent activity."
+            render()
+            return
+        }
+
+        isLoading = true
+        render()
+        ioExecutor.execute {
+            try {
+                CommunicatorApi(endpoint, token).clearRecentActivity()
+                runOnUiThread {
+                    isLoading = false
+                    statusError = null
+                    render()
+                    refreshInbox()
+                }
+            } catch (exception: IOException) {
+                showError(exception.message ?: "Could not clear recent activity.")
+            } catch (exception: JSONException) {
+                showError("The relay returned an invalid clear-activity response.")
+            } catch (exception: IllegalArgumentException) {
+                showError(exception.message ?: "The relay URL is invalid.")
+            }
+        }
+    }
+
     private fun buildTaskCard(): View {
         val card = card()
         card.addView(
@@ -373,7 +576,7 @@ class MainActivity : Activity() {
                 if (accessToken == null) {
                     "Pair this phone with the Windows host to send an instruction or request a screenshot."
                 } else {
-                    "Instructions are sent to Copilot, not executed as shell commands."
+                    "Send instruction asks Copilot for a text response. Use Control Windows desktop for mouse and keyboard actions on the PC."
                 },
                 14f,
                 COLOR_MUTED
@@ -441,7 +644,7 @@ class MainActivity : Activity() {
         card.addView(commandActions)
         card.addView(
             label(
-                "Desktop control shares a screenshot with Copilot. Every mouse or keyboard action must be approved here before it runs.",
+                "Desktop tasks check a fresh screenshot between actions. Approve actions one-by-one or choose Approve all for the rest of that task; progress and actions appear live below. Copilot still needs a vision step after each action. You can stop a task from its live card.",
                 13f,
                 COLOR_MUTED
             ),
@@ -642,40 +845,80 @@ class MainActivity : Activity() {
     private fun refreshInbox() {
         val endpoint = relayUrl
         val token = accessToken
-        if (endpoint.isNullOrBlank() || token.isNullOrBlank() || isLoading) {
+        if (endpoint.isNullOrBlank() || token.isNullOrBlank()) {
+            return
+        }
+        if (isLoading || isRefreshingInbox) {
+            scheduleNextInboxPoll()
             return
         }
 
-        isLoading = true
-        render()
+        isRefreshingInbox = true
         ioExecutor.execute {
             try {
                 val result = CommunicatorApi(endpoint, token).getInbox()
                 runOnUiThread {
+                    val trackedTaskFinished =
+                        submittedTaskId != null && result.activeTask == null
+                    val shouldRender =
+                        result != inbox || relayReachable != true || statusError != null || trackedTaskFinished
                     inbox = result
                     relayReachable = true
                     statusError = null
-                    isLoading = false
-                    render()
+                    isRefreshingInbox = false
+                    if (submittedTaskId != null &&
+                        (result.activeTask?.id == submittedTaskId || result.activeTask == null)
+                    ) {
+                        submittedTaskId = null
+                    }
+                    if (trackedTaskFinished) {
+                        copilotSessionStatus = "Task finished. See Recent activity for the result."
+                    }
+                    if (stopRequestedTaskId != null &&
+                        result.activeTask?.id != stopRequestedTaskId
+                    ) {
+                        stopRequestedTaskId = null
+                    }
+                    if (shouldRender) render()
+                    scheduleNextInboxPoll()
                 }
             } catch (exception: IOException) {
                 runOnUiThread {
-                    relayReachable = exception is RelayApiException
+                    val reachable = exception is RelayApiException
+                    val message = exception.message ?: "Could not refresh the relay inbox."
+                    val shouldRender =
+                        statusError != message || relayReachable != reachable || inbox.hostStatus != null
+                    relayReachable = reachable
                     inbox = inbox.copy(hostStatus = null)
+                    statusError = message
+                    isRefreshingInbox = false
+                    if (shouldRender) render()
+                    scheduleNextInboxPoll()
                 }
-                showError(exception.message ?: "Could not refresh the relay inbox.")
             } catch (exception: JSONException) {
                 runOnUiThread {
+                    val message = "The relay returned an invalid inbox response."
+                    val shouldRender =
+                        statusError != message || relayReachable != true || inbox.hostStatus != null
                     relayReachable = true
                     inbox = inbox.copy(hostStatus = null)
+                    statusError = message
+                    isRefreshingInbox = false
+                    if (shouldRender) render()
+                    scheduleNextInboxPoll()
                 }
-                showError("The relay returned an invalid inbox response.")
             } catch (exception: IllegalArgumentException) {
                 runOnUiThread {
+                    val message = exception.message ?: "The relay URL is invalid."
+                    val shouldRender =
+                        statusError != message || relayReachable != false || inbox.hostStatus != null
                     relayReachable = false
                     inbox = inbox.copy(hostStatus = null)
+                    statusError = message
+                    isRefreshingInbox = false
+                    if (shouldRender) render()
+                    scheduleNextInboxPoll()
                 }
-                showError(exception.message ?: "The relay URL is invalid.")
             }
         }
     }
@@ -751,8 +994,9 @@ class MainActivity : Activity() {
         AlertDialog.Builder(this)
             .setTitle("Start a Windows desktop task?")
             .setMessage(
-                "A screenshot of the current desktop will be sent to Copilot. " +
-                    "You will approve each proposed click, scroll, text entry, or key press here. " +
+                "A screenshot of the desktop will be sent to Copilot before each step. If Device Bridge is foreground, Copilot can only click the Windows taskbar until another app opens; it cannot interact with Device Bridge itself. " +
+                    "You can approve each proposed click, scroll, text entry, or key press individually, or approve all remaining actions for this task. Clicks can target the active app or Windows taskbar; scrolling is limited to the active app. " +
+                    "A final screenshot appears in Recent activity after the task completes. " +
                     "The Windows host must also have desktop control enabled. Do not approve typing passwords or secrets."
             )
             .setNegativeButton("Cancel", null)
@@ -782,7 +1026,7 @@ class MainActivity : Activity() {
         render()
         ioExecutor.execute {
             try {
-                CommunicatorApi(endpoint, token).submitTask(
+                val taskId = CommunicatorApi(endpoint, token).submitTask(
                     trimmedInstruction,
                     controlDesktop
                 )
@@ -790,11 +1034,10 @@ class MainActivity : Activity() {
                     isLoading = false
                     statusError = null
                     taskDraft = ""
-                    copilotSessionStatus = if (controlDesktop) {
-                        "Desktop task queued. Each proposed action will wait for your approval."
-                    } else {
-                        "Instruction queued in the current Copilot session."
-                    }
+                    submittedTaskId = taskId
+                    stopRequestedTaskId = null
+                    copilotSessionStatus =
+                        "Task queued. Live Copilot progress appears below; Approve All applies only to the rest of a desktop task."
                     Toast.makeText(
                         this,
                         if (controlDesktop) {
@@ -807,6 +1050,7 @@ class MainActivity : Activity() {
                         .show()
                     render()
                     refreshInbox()
+                    scheduleNextInboxPoll()
                 }
             } catch (exception: IOException) {
                 showError(exception.message ?: "Could not send the Copilot task.")
@@ -1089,7 +1333,8 @@ class MainActivity : Activity() {
         const val KEY_RELAY_URL = "relay_url"
         const val KEY_DEVICE_ID = "device_id"
         const val EXTRA_REQUEST_ID = "in.co.rithamic.devicebridge.REQUEST_ID"
-        const val POLL_INTERVAL_MS = 30_000L
+        const val IDLE_POLL_INTERVAL_MS = 30_000L
+        const val ACTIVE_POLL_INTERVAL_MS = 1_000L
         const val REQUEST_NOTIFICATION_PERMISSION = 1001
         const val PAIRING_QR_TYPE = "device-bridge-pairing"
         const val PAIRING_QR_VERSION = 1

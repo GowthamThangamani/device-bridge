@@ -148,6 +148,124 @@ test("pairs a phone once and processes a queued Copilot task", async (t) => {
   assert.equal(snapshot.recentEvents[0].summary, "Copilot completed the task.");
 });
 
+test("streams desktop progress, accepts phone cancellation, and clears local activity", async (t) => {
+  const { baseUrl } = await createFixture(t);
+  const host = await registerHost(baseUrl);
+  const phone = await pairPhone(baseUrl, host.pairingCode);
+
+  const queued = await fetch(`${baseUrl}/v1/mobile/tasks`, {
+    method: "POST",
+    headers: {
+      ...authHeaders(phone.accessToken),
+      "content-type": "application/json"
+    },
+    body: JSON.stringify({
+      instruction: "Open Notepad and type Hello World.",
+      controlDesktop: true
+    })
+  });
+  assert.equal(queued.status, 202);
+  const { taskId } = await queued.json();
+
+  let inbox = await fetch(`${baseUrl}/v1/mobile/inbox`, {
+    headers: authHeaders(phone.accessToken)
+  });
+  let snapshot = await inbox.json();
+  assert.equal(snapshot.activeTask.id, taskId);
+  assert.equal(snapshot.activeTask.status, "queued");
+  assert.equal(snapshot.activeTask.phase, "queued");
+
+  const claimed = await fetch(`${baseUrl}/v1/host/commands/next`, {
+    headers: authHeaders(host.hostToken)
+  });
+  assert.equal((await claimed.json()).command.id, taskId);
+
+  const progress = await fetch(
+    `${baseUrl}/v1/host/commands/${taskId}/progress`,
+    {
+      method: "POST",
+      headers: {
+        ...authHeaders(host.hostToken),
+        "content-type": "application/json"
+      },
+      body: JSON.stringify({
+        phase: "planning",
+        message: "Copilot is inspecting the current screen.",
+        output: "{\"action\":\"click\"",
+        actions: ["Proposed: Open Notepad."]
+      })
+    }
+  );
+  assert.equal(progress.status, 200);
+  assert.equal((await progress.json()).cancelRequested, false);
+
+  inbox = await fetch(`${baseUrl}/v1/mobile/inbox`, {
+    headers: authHeaders(phone.accessToken)
+  });
+  snapshot = await inbox.json();
+  assert.equal(snapshot.activeTask.phase, "planning");
+  assert.equal(snapshot.activeTask.output, "{\"action\":\"click\"");
+  assert.deepEqual(snapshot.activeTask.actions, ["Proposed: Open Notepad."]);
+
+  const cancel = await fetch(`${baseUrl}/v1/mobile/tasks/${taskId}/cancel`, {
+    method: "POST",
+    headers: {
+      ...authHeaders(phone.accessToken),
+      "content-type": "application/json"
+    },
+    body: "{}"
+  });
+  assert.equal(cancel.status, 202);
+
+  const cancellationCheck = await fetch(
+    `${baseUrl}/v1/host/commands/${taskId}/progress`,
+    {
+      method: "POST",
+      headers: {
+        ...authHeaders(host.hostToken),
+        "content-type": "application/json"
+      },
+      body: JSON.stringify({
+        phase: "cancelling",
+        message: "Phone requested that the task stop.",
+        output: "{\"action\":\"click\"",
+        actions: ["Proposed: Open Notepad."]
+      })
+    }
+  );
+  assert.equal(cancellationCheck.status, 200);
+  assert.equal((await cancellationCheck.json()).cancelRequested, true);
+
+  const finished = await fetch(
+    `${baseUrl}/v1/host/commands/${taskId}/result`,
+    {
+      method: "POST",
+      headers: {
+        ...authHeaders(host.hostToken),
+        "content-type": "application/json"
+      },
+      body: JSON.stringify({
+        status: "failed",
+        summary: "Task cancelled from the phone."
+      })
+    }
+  );
+  assert.equal(finished.status, 200);
+
+  const cleared = await fetch(`${baseUrl}/v1/mobile/activity/clear`, {
+    method: "POST",
+    headers: authHeaders(phone.accessToken)
+  });
+  assert.equal(cleared.status, 200);
+
+  inbox = await fetch(`${baseUrl}/v1/mobile/inbox`, {
+    headers: authHeaders(phone.accessToken)
+  });
+  snapshot = await inbox.json();
+  assert.equal(snapshot.activeTask, null);
+  assert.deepEqual(snapshot.recentEvents, []);
+});
+
 test("reports recent host and phone activity", async (t) => {
   const { baseUrl } = await createFixture(t);
   const host = await registerHost(baseUrl);
@@ -600,6 +718,36 @@ test("authorizes screenshot retrieval by paired phone and enforces expiry", asyn
 
   const future = new Date(Date.now() + 25 * 60 * 60 * 1000).toISOString();
   assert.equal(store.getScreenshot(host.hostId, screenshotId, future), undefined);
+});
+
+test("delivers a final desktop screenshot without a separate screenshot request", async (t) => {
+  const { baseUrl } = await createFixture(t);
+  const host = await registerHost(baseUrl);
+  const phone = await pairPhone(baseUrl, host.pairingCode);
+  const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+  const upload = await fetch(`${baseUrl}/v1/host/screenshots`, {
+    method: "POST",
+    headers: authHeaders(host.hostToken, { "content-type": "image/png" }),
+    body: png
+  });
+  assert.equal(upload.status, 201);
+  const { screenshotId } = await upload.json();
+
+  const inbox = await fetch(`${baseUrl}/v1/mobile/inbox`, {
+    headers: authHeaders(phone.accessToken)
+  });
+  const events = (await inbox.json()).recentEvents;
+  const screenshotEvent = events.find((event) => event.screenshotId === screenshotId);
+  assert.ok(screenshotEvent);
+  assert.equal(screenshotEvent.kind, "screenshot");
+
+  const download = await fetch(
+    `${baseUrl}/v1/mobile/screenshots/${screenshotId}`,
+    { headers: authHeaders(phone.accessToken) }
+  );
+  assert.equal(download.status, 200);
+  assert.deepEqual(Buffer.from(await download.arrayBuffer()), png);
 });
 
 test("marks a failed screenshot request and surfaces the event", async (t) => {

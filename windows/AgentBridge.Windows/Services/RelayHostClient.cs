@@ -43,6 +43,10 @@ public sealed record HostQuestionStatus(
     string? Text,
     string? ChoiceId);
 
+public sealed record TaskProgressResponse(
+    bool Updated,
+    bool CancelRequested);
+
 public sealed class RelayHostClient : IDisposable
 {
     private const int MaxScreenshotBytes = 25 * 1024 * 1024;
@@ -158,6 +162,26 @@ public sealed class RelayHostClient : IDisposable
         await EnsureSuccessAsync(response, cancellationToken);
     }
 
+    public async Task<TaskProgressResponse> UpdateTaskProgressAsync(
+        string commandId,
+        string phase,
+        string message,
+        string output,
+        IReadOnlyList<string> actions,
+        CancellationToken cancellationToken)
+    {
+        var payload = JsonSerializer.Serialize(
+            new { phase, message, output, actions },
+            JsonOptions);
+        using var content = new StringContent(payload, Encoding.UTF8, "application/json");
+        using var response = await _httpClient.PostAsync(
+            $"v1/host/commands/{Uri.EscapeDataString(commandId)}/progress",
+            content,
+            cancellationToken);
+        await EnsureSuccessAsync(response, cancellationToken);
+        return await ReadJsonAsync<TaskProgressResponse>(response, cancellationToken);
+    }
+
     public async Task<HostQuestionResponse> CreateQuestionAsync(
         string title,
         string question,
@@ -227,7 +251,7 @@ public sealed class RelayHostClient : IDisposable
     }
 
     public async Task UploadScreenshotAsync(
-        string commandId,
+        string? commandId,
         byte[] png,
         CancellationToken cancellationToken)
     {
@@ -237,7 +261,10 @@ public sealed class RelayHostClient : IDisposable
         }
 
         using var request = new HttpRequestMessage(HttpMethod.Post, "v1/host/screenshots");
-        request.Headers.Add("x-command-id", commandId);
+        if (commandId is not null)
+        {
+            request.Headers.Add("x-command-id", commandId);
+        }
         request.Content = new ByteArrayContent(png);
         request.Content.Headers.ContentType = new MediaTypeHeaderValue("image/png");
 

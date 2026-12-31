@@ -13,6 +13,7 @@ public sealed class CopilotCliRunner
 {
     public const string ModelId = "gpt-6-luna";
     public const string ReasoningEffort = "max";
+    public const string DesktopReasoningEffort = "medium";
     public const int MaxMobileSummaryLength = 1000;
     public const int MaxPromptLength = 20_000;
 
@@ -25,7 +26,9 @@ public sealed class CopilotCliRunner
         string? hostToken = null,
         string? sessionId = null,
         string? attachmentPath = null,
-        bool disableTools = false)
+        bool disableTools = false,
+        string? reasoningEffort = null,
+        Action<string, string>? onOutputChunk = null)
     {
         if (!Directory.Exists(workspace))
         {
@@ -75,7 +78,7 @@ public sealed class CopilotCliRunner
         startInfo.ArgumentList.Add("-Model");
         startInfo.ArgumentList.Add(ModelId);
         startInfo.ArgumentList.Add("-ReasoningEffort");
-        startInfo.ArgumentList.Add(ReasoningEffort);
+        startInfo.ArgumentList.Add(reasoningEffort ?? ReasoningEffort);
         if (sessionId is not null)
         {
             startInfo.ArgumentList.Add("-SessionId");
@@ -103,7 +106,12 @@ public sealed class CopilotCliRunner
         }
 
         var capturedOutput = new StringBuilder();
-        var stdoutTask = PumpOutputAsync(process.StandardOutput, "OUT", onOutput, capturedOutput);
+        var stdoutTask = PumpOutputAsync(
+            process.StandardOutput,
+            "OUT",
+            onOutput,
+            capturedOutput,
+            onOutputChunk);
         var stderrTask = PumpOutputAsync(process.StandardError, "ERR", onOutput);
         using var cancellationRegistration = cancellationToken.Register(() =>
         {
@@ -236,11 +244,47 @@ public sealed class CopilotCliRunner
         StreamReader reader,
         string streamName,
         Action<string> onOutput,
-        StringBuilder? capturedOutput = null)
+        StringBuilder? capturedOutput = null,
+        Action<string, string>? onOutputChunk = null)
     {
-        while (await reader.ReadLineAsync() is { } line)
+        var buffer = new char[1024];
+        var line = new StringBuilder();
+        while (true)
         {
-            capturedOutput?.AppendLine(line);
+            var charactersRead = await reader.ReadAsync(buffer.AsMemory());
+            if (charactersRead == 0)
+            {
+                break;
+            }
+
+            capturedOutput?.Append(buffer, 0, charactersRead);
+            onOutputChunk?.Invoke(
+                streamName,
+                new string(buffer, 0, charactersRead));
+
+            for (var index = 0; index < charactersRead; index++)
+            {
+                var character = buffer[index];
+                if (character == '\r')
+                {
+                    continue;
+                }
+                if (character == '\n')
+                {
+                    if (onOutputChunk is null)
+                    {
+                        onOutput($"{streamName}: {line}");
+                    }
+                    line.Clear();
+                    continue;
+                }
+
+                line.Append(character);
+            }
+        }
+
+        if (line.Length > 0 && onOutputChunk is null)
+        {
             onOutput($"{streamName}: {line}");
         }
     }

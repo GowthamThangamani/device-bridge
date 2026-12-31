@@ -78,7 +78,7 @@
                     <TextBlock x:Name="ModelProfileText"
                                Grid.Column="1"
                                VerticalAlignment="Center"
-                               Text="Requested model: GPT-6 Luna · max effort"
+                               Text="GPT-6 Luna · max for text tasks, medium for desktop steps"
                                FontSize="13"
                                Foreground="#66718A" />
                 </Grid>
@@ -276,7 +276,7 @@
 
         <TextBlock Grid.Row="2"
                    Margin="2,12,2,0"
-                   Text="Remote Copilot output streams to the live log. Window metadata capture is optional. Desktop control is off by default, captures screenshots only for an explicitly requested task, and requires Android approval before every click, typed text, key press, or scroll."
+                   Text="Remote Copilot output streams to the live log and phone. Desktop control is off by default and captures screenshots only for an explicitly requested task. The phone can approve actions individually or approve all remaining actions for that task; target checks remain in force."
                    TextWrapping="Wrap"
                    FontSize="12"
                    Foreground="#66718A" />

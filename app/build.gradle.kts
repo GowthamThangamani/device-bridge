@@ -4,7 +4,10 @@ plugins {
     id("com.android.application")
 }
 
-if (file("google-services.json").exists()) {
+val sideBySideDebugInstall =
+    providers.gradleProperty("deviceBridgeSideBySideDebug").orNull == "true"
+
+if (file("google-services.json").exists() && !sideBySideDebugInstall) {
     pluginManager.apply("com.google.gms.google-services")
 }
 
@@ -52,6 +55,11 @@ android {
     }
 
     buildTypes {
+        getByName("debug") {
+            if (sideBySideDebugInstall) {
+                applicationIdSuffix = ".debug"
+            }
+        }
         getByName("release") {
             ndk {
                 debugSymbolLevel = "FULL"

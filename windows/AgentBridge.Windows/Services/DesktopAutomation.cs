@@ -29,6 +29,14 @@ public sealed record DesktopAction(
 
 public sealed record DesktopPoint(int X, int Y);
 
+public sealed class DesktopForegroundChangedException : InvalidOperationException
+{
+    public DesktopForegroundChangedException(string message)
+        : base(message)
+    {
+    }
+}
+
 public static class DesktopActionParser
 {
     private const int MaxOutputLength = 8_000;
@@ -277,6 +285,33 @@ public static class DesktopInputController
         return new DesktopPoint(point.X, point.Y);
     }
 
+    public static void ValidateAction(
+        DesktopAction action,
+        DesktopCapture capture,
+        ActiveWindowMetadata target)
+    {
+        ArgumentNullException.ThrowIfNull(action);
+        ArgumentNullException.ThrowIfNull(capture);
+        ArgumentNullException.ThrowIfNull(target);
+
+        if (target.ProcessId == Environment.ProcessId &&
+            action.Kind is (DesktopActionKind.Type or DesktopActionKind.Press))
+        {
+            throw new InvalidOperationException(
+                "Device Bridge cannot receive text or key input. Open the target app from the Windows taskbar first.");
+        }
+
+        switch (action.Kind)
+        {
+            case DesktopActionKind.Click:
+                _ = GetScreenPosition(action, capture, target, allowTaskbar: true);
+                break;
+            case DesktopActionKind.Scroll:
+                _ = GetScreenPosition(action, capture, target, allowTaskbar: false);
+                break;
+        }
+    }
+
     public static void Execute(
         DesktopAction action,
         DesktopCapture capture,
@@ -285,6 +320,7 @@ public static class DesktopInputController
         ArgumentNullException.ThrowIfNull(action);
         ArgumentNullException.ThrowIfNull(capture);
         ArgumentNullException.ThrowIfNull(target);
+        ValidateAction(action, capture, target);
         EnsureTargetStillMatches(target);
 
         switch (action.Kind)
@@ -315,7 +351,7 @@ public static class DesktopInputController
         DesktopCapture capture,
         ActiveWindowMetadata target)
     {
-        var (x, y) = GetScreenPosition(action, capture, target);
+        var (x, y) = GetScreenPosition(action, capture, target, allowTaskbar: true);
         if (!SetCursorPos(x, y))
         {
             throw new Win32Exception(
@@ -352,7 +388,7 @@ public static class DesktopInputController
         DesktopCapture capture,
         ActiveWindowMetadata target)
     {
-        var (x, y) = GetScreenPosition(action, capture, target);
+        var (x, y) = GetScreenPosition(action, capture, target, allowTaskbar: false);
         if (!SetCursorPos(x, y))
         {
             throw new Win32Exception(
@@ -366,13 +402,24 @@ public static class DesktopInputController
     private static (int X, int Y) GetScreenPosition(
         DesktopAction action,
         DesktopCapture capture,
-        ActiveWindowMetadata target)
+        ActiveWindowMetadata target,
+        bool allowTaskbar)
     {
         var x = checked(capture.VirtualScreenLeft + (action.X ?? 0));
         var y = checked(capture.VirtualScreenTop + (action.Y ?? 0));
-        if (!target.Bounds.Contains(x, y))
+        var onTaskbar = allowTaskbar && ActiveWindowMetadataProvider.IsPointOnTaskbar(x, y);
+        var allowed = target.ProcessId == Environment.ProcessId
+            ? onTaskbar
+            : target.Bounds.Contains(x, y) || onTaskbar;
+        if (!allowed)
         {
-            throw new InvalidDataException("The proposed mouse position is outside the active window.");
+            var message = target.ProcessId == Environment.ProcessId
+                ? "Only a Windows taskbar click is allowed while Device Bridge is foreground."
+                : allowTaskbar
+                    ? "The proposed mouse position is outside the active window and Windows taskbar."
+                    : "The proposed mouse position is outside the active window.";
+            throw new InvalidDataException(
+                message);
         }
 
         return (x, y);
@@ -415,7 +462,7 @@ public static class DesktopInputController
     {
         if (!ActiveWindowMetadataProvider.IsSameForegroundWindow(target))
         {
-            throw new InvalidOperationException(
+            throw new DesktopForegroundChangedException(
                 "The foreground window or its position changed; no desktop input was sent.");
         }
     }

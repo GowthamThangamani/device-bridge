@@ -22,6 +22,11 @@ public sealed record ActiveWindowMetadata(
 public static class ActiveWindowMetadataProvider
 {
     private const int MaxWindowTitleLength = 512;
+    private static readonly string[] TaskbarWindowClasses =
+    [
+        "Shell_TrayWnd",
+        "Shell_SecondaryTrayWnd"
+    ];
 
     public static ActiveWindowMetadata CaptureForegroundWindow()
     {
@@ -94,6 +99,20 @@ public static class ActiveWindowMetadataProvider
             GetWindowBounds(target.WindowHandle) == target.Bounds;
     }
 
+    public static bool IsPointOnTaskbar(int x, int y)
+    {
+        foreach (var className in TaskbarWindowClasses)
+        {
+            var taskbarHandle = FindWindow(className, null);
+            if (taskbarHandle != IntPtr.Zero && GetWindowBounds(taskbarHandle).Contains(x, y))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     public static string AddToPrompt(string prompt, ActiveWindowMetadata metadata)
     {
         ArgumentNullException.ThrowIfNull(prompt);
@@ -154,6 +173,9 @@ public static class ActiveWindowMetadataProvider
 
     [DllImport("user32.dll", SetLastError = true)]
     private static extern IntPtr GetForegroundWindow();
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr FindWindow(string? className, string? windowName);
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern int GetWindowText(IntPtr windowHandle, StringBuilder text, int maxCount);

@@ -73,6 +73,25 @@ const commandResultSchema = z.object({
   summary: z.string().trim().min(1).max(1000)
 }).strict();
 
+const commandProgressSchema = z.object({
+  phase: z.enum([
+    "queued",
+    "starting",
+    "capturing",
+    "planning",
+    "waiting_for_approval",
+    "executing",
+    "verifying",
+    "uploading",
+    "cancelling",
+    "completed",
+    "failed"
+  ]),
+  message: z.string().trim().min(1).max(500),
+  output: z.string().max(4000).default(""),
+  actions: z.array(z.string().trim().min(1).max(400)).max(12).default([])
+}).strict();
+
 export interface RelayAppOptions {
   store: RelayStore;
   push: PushService;
@@ -180,6 +199,7 @@ export function createRelayApp(options: RelayAppOptions): express.Express {
 
   app.get("/v1/mobile/inbox", mobileAuth(store), (_request, response) => {
     const hostId = response.locals.hostId as string;
+    const mobileDeviceId = response.locals.deviceId as string;
     const now = new Date();
     const hostLastSeenAt = store.getHostLastSeenAt(hostId);
     response.json({
@@ -188,8 +208,17 @@ export function createRelayApp(options: RelayAppOptions): express.Express {
         lastSeenAt: hostLastSeenAt
       },
       pendingRequests: store.getPendingQuestions(hostId, new Date().toISOString()),
-      recentEvents: store.getRecentEvents(hostId)
+      recentEvents: store.getRecentEvents(hostId, mobileDeviceId),
+      activeTask: store.getActiveTaskProgress(hostId, mobileDeviceId) ?? null
     });
+  });
+
+  app.post("/v1/mobile/activity/clear", mobileAuth(store), (_request, response) => {
+    store.clearRecentEvents(
+      response.locals.deviceId as string,
+      new Date().toISOString()
+    );
+    response.json({ cleared: true });
   });
 
   app.post(
@@ -347,6 +376,53 @@ export function createRelayApp(options: RelayAppOptions): express.Express {
         parsed.data.status === "completed" ? "completed" : "stuck"
       );
       response.json({ updated: true, pushStatus: pushResult.status });
+    }
+  );
+
+  app.post(
+    "/v1/host/commands/:commandId/progress",
+    hostAuth(store),
+    (request, response) => {
+      const parsed = commandProgressSchema.safeParse(request.body);
+      if (!parsed.success) {
+        response.status(400).json({ message: "Invalid task progress update." });
+        return;
+      }
+
+      const result = store.updateCommandProgress({
+        id: routeParam(request.params.commandId),
+        hostId: response.locals.hostId as string,
+        phase: parsed.data.phase,
+        message: parsed.data.message,
+        output: parsed.data.output,
+        actions: parsed.data.actions,
+        updatedAt: new Date().toISOString()
+      });
+      if (!result.updated) {
+        response.status(409).json({ message: "Task is not running on this host." });
+        return;
+      }
+      response.json({
+        updated: true,
+        cancelRequested: result.cancelRequested
+      });
+    }
+  );
+
+  app.post(
+    "/v1/mobile/tasks/:taskId/cancel",
+    mobileAuth(store),
+    (request, response) => {
+      const cancelRequested = store.requestCommandCancellation({
+        id: routeParam(request.params.taskId),
+        hostId: response.locals.hostId as string,
+        mobileDeviceId: response.locals.deviceId as string
+      });
+      if (!cancelRequested) {
+        response.status(409).json({ message: "Task is no longer active." });
+        return;
+      }
+      response.status(202).json({ cancelRequested: true });
     }
   );
 

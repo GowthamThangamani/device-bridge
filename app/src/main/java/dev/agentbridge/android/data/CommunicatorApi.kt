@@ -36,13 +36,24 @@ class CommunicatorApi(
         val response = execute("GET", "/v1/mobile/inbox")
         val pending = response.getJSONArray("pendingRequests").toPendingRequests()
         val recent = response.getJSONArray("recentEvents").toActivityEvents()
+        val activeTask = response.optJSONObject("activeTask")?.toActiveTaskProgress()
         val hostStatus = response.optJSONObject("hostStatus")?.let {
             HostPresence(
                 online = it.getBoolean("online"),
                 lastSeenAt = it.optionalString("lastSeenAt")
             )
         }
-        return InboxSnapshot(pending, recent, hostStatus)
+        return InboxSnapshot(pending, recent, hostStatus, activeTask)
+    }
+
+    @Throws(IOException::class, JSONException::class)
+    fun cancelTask(taskId: String) {
+        execute("POST", taskPath(taskId) + "/cancel", JSONObject())
+    }
+
+    @Throws(IOException::class, JSONException::class)
+    fun clearRecentActivity() {
+        execute("POST", "/v1/mobile/activity/clear", JSONObject())
     }
 
     @Throws(IOException::class, JSONException::class)
@@ -146,6 +157,9 @@ class CommunicatorApi(
     private fun requestPath(requestId: String): String =
         "/v1/mobile/requests/${Uri.encode(requestId)}/answer"
 
+    private fun taskPath(taskId: String): String =
+        "/v1/mobile/tasks/${Uri.encode(taskId)}"
+
     @Throws(IOException::class, JSONException::class)
     private fun execute(method: String, path: String, body: JSONObject? = null): JSONObject {
         val connection = URL("$normalizedBaseUrl$path").openConnection() as? HttpURLConnection
@@ -240,6 +254,24 @@ class CommunicatorApi(
                 screenshotId = item.optionalString("screenshotId")
             )
         }
+
+    private fun JSONObject.toActiveTaskProgress(): ActiveTaskProgress {
+        val createdAt = requiredString("createdAt")
+        val actions = optJSONArray("actions")?.let { values ->
+            (0 until values.length()).map { index -> values.getString(index) }
+        }.orEmpty()
+        return ActiveTaskProgress(
+            id = requiredString("id"),
+            kind = requiredString("kind"),
+            status = requiredString("status"),
+            phase = requiredString("phase"),
+            message = requiredString("message"),
+            output = optString("output"),
+            actions = actions,
+            createdAt = createdAt,
+            updatedAt = optionalString("updatedAt") ?: createdAt
+        )
+    }
 
     private fun JSONObject.requiredString(key: String): String {
         val value = optString(key).takeIf { it.isNotBlank() && it != JSONObject.NULL.toString() }

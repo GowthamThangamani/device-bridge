@@ -96,11 +96,13 @@ and polling. Background alerts will not be available.
 
 ## Install on a physical Android phone
 
-The app supports Android 8.0 (API 26) and later. From the repository root, build and lint the
-debug APK (no emulator is needed):
+The app supports Android 8.0 (API 26) and later. To install a local debug build beside the
+signed production app, set a version code greater than the debug copy already on the phone and
+build the side-by-side APK (no emulator is needed):
 
 ```powershell
-.\gradlew.bat --console=plain lintDebug assembleDebug
+$env:DEVICE_BRIDGE_VERSION_CODE = '7'
+.\gradlew.bat --console=plain -PdeviceBridgeSideBySideDebug=true lintDebug assembleDebug
 ```
 
 Enable Developer options and USB debugging on the phone, connect it to the PC, approve the USB
@@ -110,6 +112,10 @@ debug-signed APK with:
 ```powershell
 adb install -r .\app\build\outputs\apk\debug\app-debug.apk
 ```
+
+The side-by-side option uses the `in.co.rithamic.devicebridge.debug` package and omits the
+production Firebase client configuration. Foreground polling works, but background push alerts
+are unavailable in this local debug app.
 
 The APK is written to `app/build/outputs/apk/debug/app-debug.apk`. Start the Windows host from the
 repository root:
