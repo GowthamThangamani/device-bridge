@@ -497,12 +497,12 @@ class MainActivity : Activity() {
                     return@addOnSuccessListener
                 }
 
-                showPairingDialog(pairing.relayUrl, pairing.pairingCode)
                 Toast.makeText(
                     this,
-                    "Pairing details filled in. Tap Connect.",
+                    "QR code scanned. Pairing with relay…",
                     Toast.LENGTH_SHORT
                 ).show()
+                pairWithRelay(pairing.relayUrl, pairing.pairingCode)
             }
             .addOnCanceledListener(this) {
                 showPairingDialog(initialRelayUrl, initialPairingCode)
