@@ -44,6 +44,9 @@ a workspace is not an OS sandbox.
 - `scripts/run-copilot.ps1`: invokes the installed `copilot` command with the selected model and
   optional relay MCP configuration.
 
+The Windows host requires PowerShell 7 (`pwsh.exe`) and the Copilot CLI on `PATH`. It uses
+PowerShell 7 to preserve multiword prompt arguments when invoking Copilot.
+
 The host token is stored locally with Windows DPAPI. The MCP bearer configuration is written to a
 temporary file in the user's local application data directory while Copilot runs, then deleted
 when the process exits. Android tokens are protected by Android Keystore. The relay stores token

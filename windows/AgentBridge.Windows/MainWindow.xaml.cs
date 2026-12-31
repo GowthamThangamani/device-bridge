@@ -224,7 +224,7 @@ public partial class MainWindow : Window
 
         var startInfo = new ProcessStartInfo
         {
-            FileName = "powershell.exe",
+            FileName = "pwsh.exe",
             WorkingDirectory = workspace,
             UseShellExecute = false,
             CreateNoWindow = false
@@ -251,7 +251,7 @@ public partial class MainWindow : Window
             var process = Process.Start(startInfo);
             if (process is null)
             {
-                throw new InvalidOperationException("PowerShell did not start the Copilot console.");
+                throw new InvalidOperationException("PowerShell 7 did not start the Copilot console.");
             }
             if (mcpConfig is not null)
             {
@@ -267,7 +267,7 @@ public partial class MainWindow : Window
         catch (Win32Exception exception)
         {
             mcpConfig?.Dispose();
-            AppendLog($"Could not launch PowerShell: {exception.Message}");
+            AppendLog($"Could not launch PowerShell 7: {exception.Message}");
         }
         catch (InvalidOperationException exception)
         {

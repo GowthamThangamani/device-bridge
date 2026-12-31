@@ -28,6 +28,10 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+if ($PSVersionTable.PSVersion.Major -lt 7) {
+    throw 'PowerShell 7 or later is required to preserve Copilot CLI prompt arguments.'
+}
+
 $copilot = Get-Command copilot -ErrorAction Stop
 if ($copilot.CommandType -notin @('Application', 'ExternalScript')) {
     throw 'The copilot command did not resolve to an executable script or application.'

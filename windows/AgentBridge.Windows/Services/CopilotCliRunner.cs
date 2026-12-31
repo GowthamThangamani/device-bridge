@@ -59,7 +59,7 @@ public sealed class CopilotCliRunner
 
         var startInfo = new ProcessStartInfo
         {
-            FileName = "powershell.exe",
+            FileName = "pwsh.exe",
             WorkingDirectory = workspace,
             UseShellExecute = false,
             CreateNoWindow = true,
