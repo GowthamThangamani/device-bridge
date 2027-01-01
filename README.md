@@ -173,10 +173,10 @@ repository and store CI values only in the private publishing environment.
 
 Create the app entry in Play Console, opt into Play App Signing, and upload the first signed AAB
 manually through the Console. After that initial upload, the private manual workflow can validate a
-signed bundle or publish it to the internal-testing track. Version codes `1` and `2` have been used;
-increment the workflow's version-code input for every later upload. The `device-bridge-play`
-environment supplies the Firebase Android config, upload keystore and passwords, and the
-`PLAY_STORE_JSON_KEY` service-account credential.
+signed bundle or publish it to the internal-testing track. Supply an unused version code higher
+than every previously uploaded bundle and increment the workflow's version-code input for each
+upload. The `device-bridge-play` environment supplies the Firebase Android config, upload keystore
+and passwords, and the `PLAY_STORE_JSON_KEY` service-account credential.
 
 ## Public-repository hygiene
 
