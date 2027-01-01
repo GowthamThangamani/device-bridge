@@ -836,6 +836,7 @@ public partial class MainWindow : Window
                 };
                 deviceList.Items.Add(item);
             }
+            deviceList.SelectedIndex = -1;
             disconnectButton.IsEnabled = false;
         }
 
@@ -898,6 +899,11 @@ public partial class MainWindow : Window
         };
 
         RefreshDeviceList();
+        dialog.Loaded += (_, _) =>
+        {
+            deviceList.SelectedIndex = -1;
+            disconnectButton.IsEnabled = false;
+        };
         dialog.ShowDialog();
     }
 
