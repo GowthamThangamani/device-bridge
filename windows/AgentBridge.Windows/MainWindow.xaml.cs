@@ -1005,6 +1005,7 @@ public partial class MainWindow : Window
                         () => HostStatusText.Text = $"Luna is planning · step {turn}/{MaxDesktopTurns}");
                     var stopwatch = Stopwatch.StartNew();
                     AppendLog($"OpenAI {OpenAiDesktopPlanner.ModelId} output stream · step {turn}:");
+                    AppendLog($"OpenAI {OpenAiDesktopPlanner.ModelId} raw response · step {turn}:");
                     actionOutput = await _openAiDesktopPlanner.PlanActionAsync(
                         prompt,
                         screenshotBytes,
@@ -1013,7 +1014,9 @@ public partial class MainWindow : Window
                             progress.AppendOutput(chunk);
                             Dispatcher.BeginInvoke(() => AppendLogChunk(chunk));
                         },
-                        runCancellation.Token);
+                        runCancellation.Token,
+                        responseLine =>
+                            AppendLogChunk(responseLine + Environment.NewLine));
                     AppendLogChunk(Environment.NewLine);
                     AppendLog($"Luna desktop response arrived in {stopwatch.Elapsed.TotalSeconds:F1}s.");
                 }

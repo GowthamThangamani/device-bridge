@@ -85,7 +85,8 @@ public sealed class OpenAiDesktopPlanner
         DesktopActionPrompt prompt,
         ReadOnlyMemory<byte> screenshotPng,
         Action<string>? onOutputChunk,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Action<string>? onResponseLogLine = null)
     {
         ArgumentNullException.ThrowIfNull(prompt);
         if (screenshotPng.IsEmpty)
@@ -158,8 +159,21 @@ public sealed class OpenAiDesktopPlanner
                 request,
                 HttpCompletionOption.ResponseHeadersRead,
                 timeout.Token);
+            onResponseLogLine?.Invoke(
+                $"HTTP {(int)response.StatusCode} {response.ReasonPhrase ?? response.StatusCode.ToString()}");
+            if (response.Headers.TryGetValues("x-request-id", out var requestIds))
+            {
+                onResponseLogLine?.Invoke($"x-request-id: {string.Join(", ", requestIds)}");
+            }
+
             if (!response.IsSuccessStatusCode)
             {
+                var errorBody = await response.Content.ReadAsStringAsync(timeout.Token);
+                if (errorBody.Length > 0)
+                {
+                    onResponseLogLine?.Invoke(errorBody);
+                }
+
                 throw new HttpRequestException(
                     $"OpenAI returned HTTP {(int)response.StatusCode} for the {ModelId} Responses API request.",
                     null,
@@ -169,6 +183,7 @@ public sealed class OpenAiDesktopPlanner
             var output = await ReadOutputStreamAsync(
                 response,
                 onOutputChunk,
+                onResponseLogLine,
                 timeout.Token);
             return NormalizeActionJson(output);
         }
@@ -186,6 +201,7 @@ public sealed class OpenAiDesktopPlanner
     private static async Task<string> ReadOutputStreamAsync(
         HttpResponseMessage response,
         Action<string>? onOutputChunk,
+        Action<string>? onResponseLogLine,
         CancellationToken cancellationToken)
     {
         await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
@@ -196,6 +212,7 @@ public sealed class OpenAiDesktopPlanner
 
         while (await reader.ReadLineAsync(cancellationToken) is { } line)
         {
+            onResponseLogLine?.Invoke(line);
             if (!line.StartsWith("data:", StringComparison.Ordinal))
             {
                 continue;
