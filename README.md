@@ -19,11 +19,14 @@ configuration, so it polls for updates while the app is open and does not receiv
    one host can pair up to three phones.
 3. The Windows host polls for phone requests. Normal text and MCP tasks use the selected approved
    workspace and Copilot CLI with `gpt-6-luna`, `max` reasoning effort, and `--allow-all`.
-   Follow-up phone instructions resume the same Copilot CLI session.
+   Follow-up phone instructions resume the selected Copilot CLI session. The Android app's
+   **Copilot sessions** page shows saved task history and lets you select an earlier conversation.
 4. Each phone can have only one queued or running task at a time. When it ends, the relay records
    the result and the app reports the handoff; the composer is re-enabled for your next instruction.
-   The Android app keeps the session open until **Close Copilot session** is tapped. Tasks already
-   queued or running will finish; after closing, the next instruction starts a new session.
+   The selected session stays open after completion, and task prompts, summaries, and streamed output
+   remain available in session history. Use **Continue this session** to switch back to a saved
+   conversation; tasks already queued or running must finish first. **Close Copilot session** clears
+   the current selection so the next instruction starts a new session.
 5. Copilot's final response is returned to the phone's recent activity along with the task status.
    Use **Stop task** on the active-task card to terminate the current Copilot process and its child
    tool processes; queued tasks can also be cancelled before they start.
@@ -50,8 +53,8 @@ The selected workspace and desktop controls are not sandboxes.
 
 ## Components
 
-- `app/`: native Android client for pairing, continuous Copilot sessions, questions and answers,
-  activity, screenshot requests, and screenshot viewing.
+- `app/`: native Android client for pairing, Copilot session history and continuation, questions and
+  answers, activity, screenshot requests, and screenshot viewing.
 - `windows/AgentBridge.Windows/`: WPF host for workspace selection, Copilot CLI, relay pairing,
   polling, direct Luna desktop planning, live logs, and screenshot upload. Click **View live log**
   for a dark, scrolling view of host activity and planner output.
@@ -169,12 +172,11 @@ the Play service-account JSON only authorizes Publisher API calls. Keep both out
 repository and store CI values only in the private publishing environment.
 
 Create the app entry in Play Console, opt into Play App Signing, and upload the first signed AAB
-manually through the Console. After that initial upload, the private manual workflow can publish
-subsequent AABs to the internal-testing track. The first bundle uses version code `1`; increase
-the version code for every later upload. The workflow expects these private environment secrets:
-`PLAY_SERVICE_ACCOUNT_JSON`, `ANDROID_UPLOAD_KEYSTORE_BASE64`,
-`ANDROID_UPLOAD_KEYSTORE_PASSWORD`, `ANDROID_UPLOAD_KEY_ALIAS`, and
-`ANDROID_UPLOAD_KEY_PASSWORD`.
+manually through the Console. After that initial upload, the private manual workflow can validate a
+signed bundle or publish it to the internal-testing track. Version codes `1` and `2` have been used;
+increment the workflow's version-code input for every later upload. The `device-bridge-play`
+environment supplies the Firebase Android config, upload keystore and passwords, and the
+`PLAY_STORE_JSON_KEY` service-account credential.
 
 ## Public-repository hygiene
 

@@ -37,6 +37,40 @@ export interface ActiveTaskProgress {
   updatedAt: string;
 }
 
+export interface MobileCopilotSessionSummary {
+  sessionId: string;
+  isCurrent: boolean;
+  taskCount: number;
+  preview: string;
+  startedAt: string;
+  lastActivityAt: string;
+}
+
+export interface MobileCopilotSessionTask {
+  id: string;
+  instruction: string;
+  status: string;
+  summary: string | null;
+  output: string;
+  createdAt: string;
+  completedAt: string | null;
+}
+
+export interface MobileCopilotSessionDetail {
+  sessionId: string;
+  isCurrent: boolean;
+  totalTaskCount: number;
+  offset: number;
+  hasMore: boolean;
+  tasks: MobileCopilotSessionTask[];
+}
+
+export interface MobileCopilotSessionsResult {
+  currentSessionId: string | null;
+  totalCount: number;
+  sessions: MobileCopilotSessionSummary[];
+}
+
 export interface ClaimedCommand {
   id: string;
   kind: "copilot" | "desktop" | "screenshot";
@@ -117,6 +151,22 @@ type ActiveTaskProgressRow = {
   actions_json: string | null;
   created_at: string;
   updated_at: string | null;
+};
+type CopilotSessionSummaryRow = {
+  session_id: string;
+  task_count: number;
+  preview: string | null;
+  started_at: string;
+  last_activity_at: string;
+};
+type CopilotSessionTaskRow = {
+  id: string;
+  instruction: string | null;
+  status: string;
+  summary: string | null;
+  output: string | null;
+  created_at: string;
+  completed_at: string | null;
 };
 type PairingCountRow = { count: number };
 
@@ -524,6 +574,157 @@ export class RelayStore {
       .prepare("DELETE FROM mobile_copilot_sessions WHERE mobile_device_id = ?")
       .run(mobileDeviceId);
     return result.changes === 1;
+  }
+
+  getMobileCopilotSessions(
+    hostId: string,
+    mobileDeviceId: string
+  ): MobileCopilotSessionsResult {
+    const currentSession = this.getRow<{ session_id: string }>(
+      "SELECT session_id FROM mobile_copilot_sessions WHERE mobile_device_id = ?",
+      mobileDeviceId
+    );
+    const totalCount = this.getRow<QueueCountRow>(
+      `SELECT COUNT(DISTINCT session_id) AS count
+       FROM commands
+       WHERE host_id = ? AND mobile_device_id = ?
+         AND kind = 'copilot' AND session_id IS NOT NULL`,
+      hostId,
+      mobileDeviceId
+    );
+    const currentSessionId = currentSession?.session_id ?? null;
+    const sessions = this.getRows<CopilotSessionSummaryRow>(
+      `SELECT c.session_id,
+              COUNT(*) AS task_count,
+              substr((
+                SELECT c2.instruction FROM commands c2
+                WHERE c2.host_id = c.host_id
+                  AND c2.mobile_device_id = c.mobile_device_id
+                  AND c2.session_id = c.session_id
+                  AND c2.kind = 'copilot'
+                ORDER BY c2.created_at, c2.id
+                LIMIT 1
+              ), 1, 160) AS preview,
+              MIN(c.created_at) AS started_at,
+              MAX(COALESCE(c.completed_at, c.created_at)) AS last_activity_at
+       FROM commands c
+       WHERE c.host_id = ? AND c.mobile_device_id = ?
+         AND c.kind = 'copilot' AND c.session_id IS NOT NULL
+       GROUP BY c.session_id
+       ORDER BY last_activity_at DESC, c.session_id DESC`,
+      hostId,
+      mobileDeviceId
+    ).map((session) => ({
+      sessionId: session.session_id,
+      isCurrent: session.session_id === currentSessionId,
+      taskCount: session.task_count,
+      preview: session.preview ?? "",
+      startedAt: session.started_at,
+      lastActivityAt: session.last_activity_at
+    }));
+
+    return {
+      currentSessionId,
+      totalCount: totalCount?.count ?? 0,
+      sessions
+    };
+  }
+
+  getMobileCopilotSessionDetail(
+    hostId: string,
+    mobileDeviceId: string,
+    sessionId: string,
+    offset: number,
+    limit: number
+  ): MobileCopilotSessionDetail | undefined {
+    const totalTaskCount = this.getRow<QueueCountRow>(
+      `SELECT COUNT(*) AS count
+       FROM commands
+       WHERE host_id = ? AND mobile_device_id = ?
+         AND kind = 'copilot' AND session_id = ?`,
+      hostId,
+      mobileDeviceId,
+      sessionId
+    )?.count ?? 0;
+    if (totalTaskCount === 0) return undefined;
+
+    const currentSession = this.getRow<{ session_id: string }>(
+      "SELECT session_id FROM mobile_copilot_sessions WHERE mobile_device_id = ?",
+      mobileDeviceId
+    );
+    const tasks = this.getRows<CopilotSessionTaskRow>(
+      `SELECT c.id, c.instruction, c.status, c.summary,
+              COALESCE(p.output, '') AS output, c.created_at, c.completed_at
+       FROM commands c
+       LEFT JOIN command_progress p ON p.command_id = c.id
+       WHERE c.host_id = ? AND c.mobile_device_id = ?
+         AND c.kind = 'copilot' AND c.session_id = ?
+       ORDER BY c.created_at DESC, c.id DESC
+       LIMIT ? OFFSET ?`,
+      hostId,
+      mobileDeviceId,
+      sessionId,
+      limit,
+      offset
+    ).reverse().map((task) => ({
+      id: task.id,
+      instruction: task.instruction ?? "",
+      status: task.status,
+      summary: task.summary,
+      output: task.output ?? "",
+      createdAt: task.created_at,
+      completedAt: task.completed_at
+    }));
+
+    return {
+      sessionId,
+      isCurrent: currentSession?.session_id === sessionId,
+      totalTaskCount,
+      offset,
+      hasMore: offset + tasks.length < totalTaskCount,
+      tasks
+    };
+  }
+
+  continueMobileCopilotSession(
+    hostId: string,
+    mobileDeviceId: string,
+    sessionId: string,
+    continuedAt: string
+  ): "continued" | "not-found" | "task-active" {
+    const transaction = this.database.transaction(() => {
+      const active = this.getRow<QueueCountRow>(
+        `SELECT COUNT(*) AS count FROM commands
+         WHERE host_id = ? AND mobile_device_id = ?
+           AND kind IN ('copilot', 'desktop') AND status IN ('queued', 'running')`,
+        hostId,
+        mobileDeviceId
+      );
+      if ((active?.count ?? 0) > 0) return "task-active";
+
+      const session = this.getRow<{ id: string }>(
+        `SELECT id FROM commands
+         WHERE host_id = ? AND mobile_device_id = ?
+           AND kind = 'copilot' AND session_id = ?
+         LIMIT 1`,
+        hostId,
+        mobileDeviceId,
+        sessionId
+      );
+      if (!session) return "not-found";
+
+      this.database
+        .prepare(
+          `INSERT INTO mobile_copilot_sessions (mobile_device_id, session_id, created_at)
+           VALUES (?, ?, ?)
+           ON CONFLICT(mobile_device_id) DO UPDATE SET
+             session_id = excluded.session_id,
+             created_at = excluded.created_at`
+        )
+        .run(mobileDeviceId, sessionId, continuedAt);
+      return "continued";
+    });
+    return transaction();
   }
 
   createCommand(input: {

@@ -196,6 +196,259 @@ test("requires a task to finish before the phone can submit its next prompt", as
   assert.equal(secondCommand.sessionId, firstCommand.sessionId);
 });
 
+test("lists Copilot session history and resumes a selected prior session", async (t) => {
+  const { baseUrl } = await createFixture(t);
+  const host = await registerHost(baseUrl);
+  const phone = await pairPhone(baseUrl, host.pairingCode);
+  const submitTask = async (instruction) => {
+    const response = await fetch(`${baseUrl}/v1/mobile/tasks`, {
+      method: "POST",
+      headers: {
+        ...authHeaders(phone.accessToken),
+        "content-type": "application/json"
+      },
+      body: JSON.stringify({ instruction })
+    });
+    assert.equal(response.status, 202);
+    return (await response.json()).taskId;
+  };
+  const finishTask = async (taskId, summary, output) => {
+    const next = await fetch(`${baseUrl}/v1/host/commands/next`, {
+      headers: authHeaders(host.hostToken)
+    });
+    const command = (await next.json()).command;
+    assert.equal(command.id, taskId);
+
+    const progress = await fetch(
+      `${baseUrl}/v1/host/commands/${taskId}/progress`,
+      {
+        method: "POST",
+        headers: {
+          ...authHeaders(host.hostToken),
+          "content-type": "application/json"
+        },
+        body: JSON.stringify({
+          phase: "completed",
+          message: "Copilot task completed.",
+          output,
+          actions: []
+        })
+      }
+    );
+    assert.equal(progress.status, 200);
+
+    const result = await fetch(
+      `${baseUrl}/v1/host/commands/${taskId}/result`,
+      {
+        method: "POST",
+        headers: {
+          ...authHeaders(host.hostToken),
+          "content-type": "application/json"
+        },
+        body: JSON.stringify({ status: "completed", summary })
+      }
+    );
+    assert.equal(result.status, 200);
+    return command;
+  };
+  const getSessions = async () => {
+    const response = await fetch(`${baseUrl}/v1/mobile/sessions`, {
+      headers: authHeaders(phone.accessToken)
+    });
+    assert.equal(response.status, 200);
+    return response.json();
+  };
+
+  const firstTaskId = await submitTask("Build the first feature.");
+  const firstCommand = await finishTask(
+    firstTaskId,
+    "First feature completed.",
+    "First task output."
+  );
+  const firstSessionId = firstCommand.sessionId;
+
+  let history = await getSessions();
+  assert.equal(history.currentSessionId, firstSessionId);
+  assert.equal(history.totalCount, 1);
+  assert.equal(history.sessions[0].isCurrent, true);
+  assert.equal(history.sessions[0].taskCount, 1);
+  assert.equal(history.sessions[0].preview, "Build the first feature.");
+
+  const detailResponse = await fetch(
+    `${baseUrl}/v1/mobile/sessions/${firstSessionId}`,
+    { headers: authHeaders(phone.accessToken) }
+  );
+  assert.equal(detailResponse.status, 200);
+  const detail = await detailResponse.json();
+  assert.equal(detail.sessionId, firstSessionId);
+  assert.equal(detail.isCurrent, true);
+  assert.equal(detail.totalTaskCount, 1);
+  assert.equal(detail.hasMore, false);
+  assert.equal(detail.tasks[0].instruction, "Build the first feature.");
+  assert.equal(detail.tasks[0].summary, "First feature completed.");
+  assert.equal(detail.tasks[0].output, "First task output.");
+
+  const close = await fetch(`${baseUrl}/v1/mobile/session/close`, {
+    method: "POST",
+    headers: authHeaders(phone.accessToken)
+  });
+  assert.equal(close.status, 200);
+  assert.deepEqual(await close.json(), { closed: true });
+
+  history = await getSessions();
+  assert.equal(history.currentSessionId, null);
+  assert.equal(history.sessions.length, 1);
+  assert.equal(history.sessions[0].isCurrent, false);
+
+  const secondTaskId = await submitTask("Build a separate feature.");
+  const secondCommand = await finishTask(
+    secondTaskId,
+    "Second feature completed.",
+    "Second task output."
+  );
+  assert.notEqual(secondCommand.sessionId, firstSessionId);
+
+  const resume = await fetch(
+    `${baseUrl}/v1/mobile/sessions/${firstSessionId}/continue`,
+    {
+      method: "POST",
+      headers: authHeaders(phone.accessToken)
+    }
+  );
+  assert.equal(resume.status, 200);
+  assert.deepEqual(await resume.json(), {
+    continued: true,
+    sessionId: firstSessionId
+  });
+
+  const thirdTaskId = await submitTask("Continue the first feature.");
+  const thirdCommand = await finishTask(
+    thirdTaskId,
+    "First feature continued.",
+    "Third task output."
+  );
+  assert.equal(thirdCommand.sessionId, firstSessionId);
+
+  history = await getSessions();
+  assert.equal(history.currentSessionId, firstSessionId);
+  const resumedDetailResponse = await fetch(
+    `${baseUrl}/v1/mobile/sessions/${firstSessionId}`,
+    { headers: authHeaders(phone.accessToken) }
+  );
+  const resumedDetail = await resumedDetailResponse.json();
+  assert.equal(resumedDetail.isCurrent, true);
+  assert.equal(resumedDetail.totalTaskCount, 2);
+  assert.deepEqual(
+    resumedDetail.tasks.map((task) => task.instruction),
+    ["Build the first feature.", "Continue the first feature."]
+  );
+  const olderPageResponse = await fetch(
+    `${baseUrl}/v1/mobile/sessions/${firstSessionId}?offset=1`,
+    { headers: authHeaders(phone.accessToken) }
+  );
+  assert.equal(olderPageResponse.status, 200);
+  const olderPage = await olderPageResponse.json();
+  assert.equal(olderPage.offset, 1);
+  assert.deepEqual(
+    olderPage.tasks.map((task) => task.instruction),
+    ["Build the first feature."]
+  );
+});
+
+test("session history is device-scoped and switching is blocked during a task", async (t) => {
+  const { baseUrl } = await createFixture(t);
+  const host = await registerHost(baseUrl);
+  const phone = await pairPhone(baseUrl, host.pairingCode);
+  const nextPairingResponse = await fetch(`${baseUrl}/v1/host/pairing`, {
+    method: "POST",
+    headers: authHeaders(host.hostToken)
+  });
+  assert.equal(nextPairingResponse.status, 200);
+  const secondPhone = await pairPhone(
+    baseUrl,
+    (await nextPairingResponse.json()).pairingCode,
+    "Second phone"
+  );
+
+  const firstTask = await fetch(`${baseUrl}/v1/mobile/tasks`, {
+    method: "POST",
+    headers: {
+      ...authHeaders(phone.accessToken),
+      "content-type": "application/json"
+    },
+    body: JSON.stringify({ instruction: "Create a session for this phone." })
+  });
+  assert.equal(firstTask.status, 202);
+  const firstTaskId = (await firstTask.json()).taskId;
+  const claimed = await fetch(`${baseUrl}/v1/host/commands/next`, {
+    headers: authHeaders(host.hostToken)
+  });
+  const firstCommand = (await claimed.json()).command;
+  assert.equal(firstCommand.id, firstTaskId);
+
+  const finish = await fetch(
+    `${baseUrl}/v1/host/commands/${firstTaskId}/result`,
+    {
+      method: "POST",
+      headers: {
+        ...authHeaders(host.hostToken),
+        "content-type": "application/json"
+      },
+      body: JSON.stringify({
+        status: "completed",
+        summary: "First task completed."
+      })
+    }
+  );
+  assert.equal(finish.status, 200);
+
+  const hiddenDetail = await fetch(
+    `${baseUrl}/v1/mobile/sessions/${firstCommand.sessionId}`,
+    { headers: authHeaders(secondPhone.accessToken) }
+  );
+  assert.equal(hiddenDetail.status, 404);
+  const secondPhoneHistory = await fetch(`${baseUrl}/v1/mobile/sessions`, {
+    headers: authHeaders(secondPhone.accessToken)
+  });
+  assert.equal(secondPhoneHistory.status, 200);
+  const secondPhoneSessions = await secondPhoneHistory.json();
+  assert.equal(secondPhoneSessions.currentSessionId, null);
+  assert.equal(secondPhoneSessions.totalCount, 0);
+  assert.deepEqual(secondPhoneSessions.sessions, []);
+  const hiddenContinue = await fetch(
+    `${baseUrl}/v1/mobile/sessions/${firstCommand.sessionId}/continue`,
+    {
+      method: "POST",
+      headers: authHeaders(secondPhone.accessToken)
+    }
+  );
+  assert.equal(hiddenContinue.status, 404);
+
+  const close = await fetch(`${baseUrl}/v1/mobile/session/close`, {
+    method: "POST",
+    headers: authHeaders(phone.accessToken)
+  });
+  assert.equal(close.status, 200);
+  const activeTask = await fetch(`${baseUrl}/v1/mobile/tasks`, {
+    method: "POST",
+    headers: {
+      ...authHeaders(phone.accessToken),
+      "content-type": "application/json"
+    },
+    body: JSON.stringify({ instruction: "Keep this task running." })
+  });
+  assert.equal(activeTask.status, 202);
+
+  const blockedContinue = await fetch(
+    `${baseUrl}/v1/mobile/sessions/${firstCommand.sessionId}/continue`,
+    {
+      method: "POST",
+      headers: authHeaders(phone.accessToken)
+    }
+  );
+  assert.equal(blockedContinue.status, 409);
+});
+
 test("phone stop signal reaches running tasks and cancels queued tasks before start", async (t) => {
   const { baseUrl, store } = await createFixture(t);
   const host = await registerHost(baseUrl);

@@ -27,6 +27,7 @@ const MAX_SCREENSHOT_BYTES = 25 * 1024 * 1024;
 const SCREENSHOT_RETENTION_MS = 24 * 60 * 60 * 1000;
 const HOST_ONLINE_WINDOW_MS = 45_000;
 const MOBILE_ONLINE_WINDOW_MS = 90_000;
+const COPILOT_SESSION_TASK_PAGE_SIZE = 25;
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
 const pairSchema = z.object({
@@ -43,6 +44,11 @@ const pushTokenSchema = z.object({
 const taskSchema = z.object({
   instruction: z.string().trim().min(1).max(20_000),
   controlDesktop: z.boolean().default(false)
+}).strict();
+
+const copilotSessionIdSchema = z.string().uuid();
+const copilotSessionPageSchema = z.object({
+  offset: z.coerce.number().int().min(0).max(100_000).default(0)
 }).strict();
 
 const mcpCapabilitySchema = z.object({
@@ -326,6 +332,80 @@ export function createRelayApp(options: RelayAppOptions): express.Express {
     }
     response.status(202).json({ taskId, status: "queued" });
   });
+
+  app.get("/v1/mobile/sessions", mobileAuth(store), (_request, response) => {
+    response.json(
+      store.getMobileCopilotSessions(
+        response.locals.hostId as string,
+        response.locals.deviceId as string
+      )
+    );
+  });
+
+  app.get(
+    "/v1/mobile/sessions/:sessionId",
+    mobileAuth(store),
+    (request, response) => {
+      const sessionId = copilotSessionIdSchema.safeParse(
+        routeParam(request.params.sessionId)
+      );
+      if (!sessionId.success) {
+        response.status(400).json({ message: "Invalid Copilot session ID." });
+        return;
+      }
+
+      const query = copilotSessionPageSchema.safeParse(request.query);
+      if (!query.success) {
+        response.status(400).json({ message: "Invalid session history page." });
+        return;
+      }
+
+      const detail = store.getMobileCopilotSessionDetail(
+        response.locals.hostId as string,
+        response.locals.deviceId as string,
+        sessionId.data,
+        query.data.offset,
+        COPILOT_SESSION_TASK_PAGE_SIZE
+      );
+      if (!detail) {
+        response.status(404).json({ message: "Copilot session was not found." });
+        return;
+      }
+      response.json(detail);
+    }
+  );
+
+  app.post(
+    "/v1/mobile/sessions/:sessionId/continue",
+    mobileAuth(store),
+    (request, response) => {
+      const sessionId = copilotSessionIdSchema.safeParse(
+        routeParam(request.params.sessionId)
+      );
+      if (!sessionId.success) {
+        response.status(400).json({ message: "Invalid Copilot session ID." });
+        return;
+      }
+
+      const result = store.continueMobileCopilotSession(
+        response.locals.hostId as string,
+        response.locals.deviceId as string,
+        sessionId.data,
+        new Date().toISOString()
+      );
+      if (result === "not-found") {
+        response.status(404).json({ message: "Copilot session was not found." });
+        return;
+      }
+      if (result === "task-active") {
+        response.status(409).json({
+          message: "Wait for the current task to finish before switching Copilot sessions."
+        });
+        return;
+      }
+      response.json({ continued: true, sessionId: sessionId.data });
+    }
+  );
 
   app.post("/v1/mobile/session/close", mobileAuth(store), (_request, response) => {
     const closed = store.closeCopilotSession(

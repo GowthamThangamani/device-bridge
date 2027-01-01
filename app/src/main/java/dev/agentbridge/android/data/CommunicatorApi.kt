@@ -96,6 +96,34 @@ class CommunicatorApi(
         execute("POST", "/v1/mobile/session/close", JSONObject()).getBoolean("closed")
 
     @Throws(IOException::class, JSONException::class)
+    fun getCopilotSessions(): CopilotSessionsSnapshot =
+        execute("GET", "/v1/mobile/sessions").toCopilotSessionsSnapshot()
+
+    @Throws(IOException::class, JSONException::class)
+    fun getCopilotSessionDetail(
+        sessionId: String,
+        offset: Int = 0
+    ): CopilotSessionDetail {
+        require(offset in 0..MAX_SESSION_TASK_OFFSET) {
+            "The session history offset is outside the supported range."
+        }
+        val path = "/v1/mobile/sessions/${Uri.encode(sessionId)}?offset=$offset"
+        return execute("GET", path).toCopilotSessionDetail()
+    }
+
+    @Throws(IOException::class, JSONException::class)
+    fun continueCopilotSession(sessionId: String) {
+        val response = execute(
+            "POST",
+            "/v1/mobile/sessions/${Uri.encode(sessionId)}/continue",
+            JSONObject()
+        )
+        if (!response.getBoolean("continued")) {
+            throw JSONException("The relay did not continue the Copilot session.")
+        }
+    }
+
+    @Throws(IOException::class, JSONException::class)
     fun requestScreenshot(): String =
         execute("POST", "/v1/mobile/screenshots/request")
             .requiredString("commandId")
@@ -278,6 +306,48 @@ class CommunicatorApi(
         )
     }
 
+    private fun JSONObject.toCopilotSessionsSnapshot(): CopilotSessionsSnapshot {
+        val sessions = getJSONArray("sessions")
+        return CopilotSessionsSnapshot(
+            currentSessionId = optionalString("currentSessionId"),
+            totalCount = getInt("totalCount"),
+            sessions = (0 until sessions.length()).map { index ->
+                val item = sessions.getJSONObject(index)
+                CopilotSessionSummary(
+                    sessionId = item.requiredString("sessionId"),
+                    isCurrent = item.getBoolean("isCurrent"),
+                    taskCount = item.getInt("taskCount"),
+                    preview = item.requiredString("preview"),
+                    startedAt = item.requiredString("startedAt"),
+                    lastActivityAt = item.requiredString("lastActivityAt")
+                )
+            }
+        )
+    }
+
+    private fun JSONObject.toCopilotSessionDetail(): CopilotSessionDetail {
+        val tasks = getJSONArray("tasks")
+        return CopilotSessionDetail(
+            sessionId = requiredString("sessionId"),
+            isCurrent = getBoolean("isCurrent"),
+            totalTaskCount = getInt("totalTaskCount"),
+            offset = getInt("offset"),
+            hasMore = getBoolean("hasMore"),
+            tasks = (0 until tasks.length()).map { index ->
+                val item = tasks.getJSONObject(index)
+                CopilotSessionTask(
+                    id = item.requiredString("id"),
+                    instruction = item.requiredString("instruction"),
+                    status = item.requiredString("status"),
+                    summary = item.optionalString("summary"),
+                    output = item.optString("output"),
+                    createdAt = item.requiredString("createdAt"),
+                    completedAt = item.optionalString("completedAt")
+                )
+            }
+        )
+    }
+
     private fun JSONObject.requiredString(key: String): String {
         val value = optString(key).takeIf { it.isNotBlank() && it != JSONObject.NULL.toString() }
             ?: throw JSONException("Relay response is missing '$key'.")
@@ -301,6 +371,7 @@ class CommunicatorApi(
         private const val READ_TIMEOUT_MS = 15_000
         private const val SCREENSHOT_READ_TIMEOUT_MS = 60_000
         private const val MAX_SCREENSHOT_BYTES = 25L * 1024 * 1024
+        private const val MAX_SESSION_TASK_OFFSET = 100_000
     }
 }
 

@@ -34,6 +34,40 @@ data class ActiveTaskProgress(
     val updatedAt: String
 )
 
+data class CopilotSessionSummary(
+    val sessionId: String,
+    val isCurrent: Boolean,
+    val taskCount: Int,
+    val preview: String,
+    val startedAt: String,
+    val lastActivityAt: String
+)
+
+data class CopilotSessionsSnapshot(
+    val currentSessionId: String?,
+    val totalCount: Int,
+    val sessions: List<CopilotSessionSummary>
+)
+
+data class CopilotSessionTask(
+    val id: String,
+    val instruction: String,
+    val status: String,
+    val summary: String?,
+    val output: String,
+    val createdAt: String,
+    val completedAt: String?
+)
+
+data class CopilotSessionDetail(
+    val sessionId: String,
+    val isCurrent: Boolean,
+    val totalTaskCount: Int,
+    val offset: Int,
+    val hasMore: Boolean,
+    val tasks: List<CopilotSessionTask>
+)
+
 data class HostPresence(
     val online: Boolean,
     val lastSeenAt: String?

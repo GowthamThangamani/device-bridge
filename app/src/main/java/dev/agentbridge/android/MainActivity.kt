@@ -1,6 +1,7 @@
 package dev.agentbridge.android
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.pm.PackageManager
@@ -21,6 +22,7 @@ import android.util.Log
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.window.OnBackInvokedDispatcher
 import android.widget.Button
 import android.widget.EditText
 import android.widget.ImageView
@@ -34,6 +36,10 @@ import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
 import dev.agentbridge.android.data.ActiveTaskProgress
 import dev.agentbridge.android.data.ActivityEvent
 import dev.agentbridge.android.data.CommunicatorApi
+import dev.agentbridge.android.data.CopilotSessionDetail
+import dev.agentbridge.android.data.CopilotSessionSummary
+import dev.agentbridge.android.data.CopilotSessionTask
+import dev.agentbridge.android.data.CopilotSessionsSnapshot
 import dev.agentbridge.android.data.InboxSnapshot
 import dev.agentbridge.android.data.PendingRequest
 import dev.agentbridge.android.data.PushTokenRegistration
@@ -49,6 +55,12 @@ import java.security.GeneralSecurityException
 import java.util.concurrent.Executors
 
 class MainActivity : Activity() {
+    private enum class Page {
+        HOME,
+        SESSIONS,
+        SESSION_DETAIL
+    }
+
     private val preferences by lazy {
         getSharedPreferences(PREFERENCES_NAME, MODE_PRIVATE)
     }
@@ -71,6 +83,19 @@ class MainActivity : Activity() {
     private var stopRequestedTaskId: String? = null
     private var taskDraft = ""
     private var copilotSessionStatus: String? = null
+    private var page = Page.HOME
+    private var copilotSessions: CopilotSessionsSnapshot? = null
+    private var selectedCopilotSessionId: String? = null
+    private var copilotSessionDetail: CopilotSessionDetail? = null
+    private var copilotSessionsError: String? = null
+    private var copilotSessionDetailError: String? = null
+    private var isLoadingCopilotSessions = false
+    private var isLoadingCopilotSessionDetail = false
+    private var isLoadingOlderSessionTasks = false
+    private var isContinuingCopilotSession = false
+    private var homeScrollY = 0
+    private var copilotSessionsScrollY = 0
+    private var copilotSessionDetailScrollY = 0
     private var contentScrollView: ScrollView? = null
     private var isQrScanPending = false
     private var pendingQrScanAction: (() -> Unit)? = null
@@ -85,6 +110,13 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            onBackInvokedDispatcher.registerOnBackInvokedCallback(
+                OnBackInvokedDispatcher.PRIORITY_DEFAULT
+            ) {
+                handleBackNavigation()
+            }
+        }
         requestedRequestId = intent.getStringExtra(EXTRA_REQUEST_ID)
         relayUrl = preferences.getString(KEY_RELAY_URL, null)
         try {
@@ -123,6 +155,20 @@ class MainActivity : Activity() {
         requestedRequestId = intent.getStringExtra(EXTRA_REQUEST_ID)
         refreshInbox()
         scheduleNextInboxPoll()
+    }
+
+    @SuppressLint("GestureBackNavigation")
+    @Deprecated("Use the OnBackInvokedDispatcher callback on supported Android versions.")
+    override fun onBackPressed() {
+        handleBackNavigation()
+    }
+
+    private fun handleBackNavigation() {
+        when (page) {
+            Page.HOME -> finish()
+            Page.SESSIONS -> navigateToPage(Page.HOME)
+            Page.SESSION_DETAIL -> navigateToPage(Page.SESSIONS)
+        }
     }
 
     @Deprecated("Use the platform permission flow while this app stays dependency-light.")
@@ -173,7 +219,7 @@ class MainActivity : Activity() {
     }
 
     private fun render() {
-        val previousScrollY = contentScrollView?.scrollY ?: 0
+        saveVisibleScrollPosition()
         val scrollView = ScrollView(this).apply {
             setBackgroundColor(COLOR_BACKGROUND)
             isFillViewport = true
@@ -181,6 +227,30 @@ class MainActivity : Activity() {
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(20), dp(28), dp(20), dp(28))
+        }
+
+        if (page != Page.HOME) {
+            when (page) {
+                Page.HOME -> Unit
+                Page.SESSIONS -> renderCopilotSessionsPage(content)
+                Page.SESSION_DETAIL -> renderCopilotSessionDetailPage(content)
+            }
+            scrollView.addView(content)
+            setContentView(scrollView)
+            contentScrollView = scrollView
+            val restoreScrollY = when (page) {
+                Page.HOME -> homeScrollY
+                Page.SESSIONS -> copilotSessionsScrollY
+                Page.SESSION_DETAIL -> copilotSessionDetailScrollY
+            }
+            if (restoreScrollY > 0) {
+                scrollView.post {
+                    if (contentScrollView === scrollView) {
+                        scrollView.scrollTo(0, restoreScrollY)
+                    }
+                }
+            }
+            return
         }
 
         content.addView(
@@ -225,6 +295,14 @@ class MainActivity : Activity() {
             spacedParams(bottom = 10)
         )
         content.addView(buildTaskCard(), spacedParams(bottom = 24))
+        if (accessToken != null) {
+            content.addView(
+                actionButton("Browse Copilot sessions", false) {
+                    openCopilotSessions()
+                },
+                spacedParams(bottom = 24)
+            )
+        }
 
         inbox.activeTask?.let { activeTask ->
             content.addView(
@@ -289,9 +367,573 @@ class MainActivity : Activity() {
         scrollView.addView(content)
         setContentView(scrollView)
         contentScrollView = scrollView
-        if (previousScrollY > 0) {
-            scrollView.post { scrollView.scrollTo(0, previousScrollY) }
+        if (homeScrollY > 0) {
+            scrollView.post {
+                if (contentScrollView === scrollView) {
+                    scrollView.scrollTo(0, homeScrollY)
+                }
+            }
         }
+    }
+
+    private fun saveVisibleScrollPosition() {
+        val scrollY = contentScrollView?.scrollY ?: return
+        when (page) {
+            Page.HOME -> homeScrollY = scrollY
+            Page.SESSIONS -> copilotSessionsScrollY = scrollY
+            Page.SESSION_DETAIL -> copilotSessionDetailScrollY = scrollY
+        }
+    }
+
+    private fun navigateToPage(destination: Page) {
+        saveVisibleScrollPosition()
+        page = destination
+        contentScrollView = null
+        render()
+    }
+
+    private fun openCopilotSessions() {
+        if (relayUrl.isNullOrBlank() || accessToken.isNullOrBlank()) {
+            statusError = "Pair this phone before viewing Copilot sessions."
+            render()
+            return
+        }
+
+        copilotSessionsError = null
+        navigateToPage(Page.SESSIONS)
+        loadCopilotSessions()
+    }
+
+    private fun loadCopilotSessions() {
+        val endpoint = relayUrl
+        val token = accessToken
+        if (endpoint.isNullOrBlank() || token.isNullOrBlank()) {
+            showCopilotSessionError(
+                "Pair this phone before loading Copilot sessions.",
+                Page.SESSIONS
+            )
+            return
+        }
+        if (isLoadingCopilotSessions) return
+
+        isLoadingCopilotSessions = true
+        copilotSessionsError = null
+        render()
+        ioExecutor.execute {
+            try {
+                val result = CommunicatorApi(endpoint, token).getCopilotSessions()
+                runOnUiThread {
+                    isLoadingCopilotSessions = false
+                    copilotSessions = result
+                    copilotSessionsError = null
+                    render()
+                }
+            } catch (exception: IOException) {
+                handleCopilotSessionIoError(
+                    exception,
+                    "Could not load Copilot sessions.",
+                    Page.SESSIONS
+                )
+            } catch (exception: JSONException) {
+                showCopilotSessionError(
+                    "The relay returned invalid Copilot session history.",
+                    Page.SESSIONS
+                )
+            } catch (exception: IllegalArgumentException) {
+                showCopilotSessionError(
+                    exception.message ?: "The relay URL is invalid.",
+                    Page.SESSIONS
+                )
+            }
+        }
+    }
+
+    private fun openCopilotSessionDetail(sessionId: String) {
+        selectedCopilotSessionId = sessionId
+        copilotSessionDetail = null
+        copilotSessionDetailError = null
+        isLoadingCopilotSessionDetail = false
+        isLoadingOlderSessionTasks = false
+        isContinuingCopilotSession = false
+        copilotSessionDetailScrollY = 0
+        navigateToPage(Page.SESSION_DETAIL)
+        loadCopilotSessionDetail(sessionId, offset = 0)
+    }
+
+    private fun loadCopilotSessionDetail(
+        sessionId: String,
+        offset: Int,
+        loadOlder: Boolean = false
+    ) {
+        if (selectedCopilotSessionId != sessionId) return
+        if (loadOlder) {
+            if (isLoadingOlderSessionTasks) return
+            isLoadingOlderSessionTasks = true
+        } else {
+            if (isLoadingCopilotSessionDetail) return
+            isLoadingCopilotSessionDetail = true
+        }
+
+        val endpoint = relayUrl
+        val token = accessToken
+        if (endpoint.isNullOrBlank() || token.isNullOrBlank()) {
+            showCopilotSessionError(
+                "Pair this phone before loading session history.",
+                Page.SESSION_DETAIL,
+                sessionId
+            )
+            return
+        }
+
+        copilotSessionDetailError = null
+        render()
+        ioExecutor.execute {
+            try {
+                val result = CommunicatorApi(endpoint, token)
+                    .getCopilotSessionDetail(sessionId, offset)
+                runOnUiThread {
+                    if (selectedCopilotSessionId != sessionId) return@runOnUiThread
+                    if (loadOlder) {
+                        isLoadingOlderSessionTasks = false
+                    } else {
+                        isLoadingCopilotSessionDetail = false
+                    }
+
+                    val previous = copilotSessionDetail
+                    copilotSessionDetail = if (loadOlder && previous != null) {
+                        previous.copy(
+                            totalTaskCount = result.totalTaskCount,
+                            hasMore = result.hasMore,
+                            tasks = result.tasks + previous.tasks
+                        )
+                    } else {
+                        result
+                    }
+                    copilotSessionDetailError = null
+                    render()
+                }
+            } catch (exception: IOException) {
+                handleCopilotSessionIoError(
+                    exception,
+                    "Could not load this Copilot session.",
+                    Page.SESSION_DETAIL,
+                    sessionId
+                )
+            } catch (exception: JSONException) {
+                showCopilotSessionError(
+                    "The relay returned invalid session history.",
+                    Page.SESSION_DETAIL,
+                    sessionId
+                )
+            } catch (exception: IllegalArgumentException) {
+                showCopilotSessionError(
+                    exception.message ?: "The relay URL is invalid.",
+                    Page.SESSION_DETAIL,
+                    sessionId
+                )
+            }
+        }
+    }
+
+    private fun loadOlderCopilotSessionTasks() {
+        val detail = copilotSessionDetail ?: return
+        if (!detail.hasMore) return
+        val nextOffset = detail.offset + detail.tasks.size
+        loadCopilotSessionDetail(detail.sessionId, nextOffset, loadOlder = true)
+    }
+
+    private fun continueSelectedCopilotSession(sessionId: String) {
+        val endpoint = relayUrl
+        val token = accessToken
+        if (endpoint.isNullOrBlank() || token.isNullOrBlank()) {
+            showCopilotSessionError(
+                "Pair this phone before continuing a Copilot session.",
+                Page.SESSION_DETAIL,
+                sessionId
+            )
+            return
+        }
+        if (isContinuingCopilotSession) return
+
+        isContinuingCopilotSession = true
+        copilotSessionDetailError = null
+        render()
+        ioExecutor.execute {
+            try {
+                CommunicatorApi(endpoint, token).continueCopilotSession(sessionId)
+                runOnUiThread {
+                    isContinuingCopilotSession = false
+                    copilotSessionStatus =
+                        "Session switched. The next task will continue this Copilot conversation."
+                    copilotSessions = copilotSessions?.let { snapshot ->
+                        snapshot.copy(
+                            currentSessionId = sessionId,
+                            sessions = snapshot.sessions.map { session ->
+                                session.copy(isCurrent = session.sessionId == sessionId)
+                            }
+                        )
+                    }
+                    if (copilotSessionDetail?.sessionId == sessionId) {
+                        copilotSessionDetail = copilotSessionDetail?.copy(isCurrent = true)
+                    }
+                    copilotSessionDetailError = null
+                    Toast.makeText(
+                        this,
+                        "This Copilot session will continue with your next task.",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    render()
+                }
+            } catch (exception: IOException) {
+                handleCopilotSessionIoError(
+                    exception,
+                    "Could not continue this Copilot session.",
+                    Page.SESSION_DETAIL,
+                    sessionId
+                )
+            } catch (exception: JSONException) {
+                showCopilotSessionError(
+                    "The relay returned an invalid session response.",
+                    Page.SESSION_DETAIL,
+                    sessionId
+                )
+            } catch (exception: IllegalArgumentException) {
+                showCopilotSessionError(
+                    exception.message ?: "The relay URL is invalid.",
+                    Page.SESSION_DETAIL,
+                    sessionId
+                )
+            }
+        }
+    }
+
+    private fun handleCopilotSessionIoError(
+        exception: IOException,
+        fallback: String,
+        targetPage: Page,
+        sessionId: String? = null
+    ) {
+        if (exception is RelayApiException && exception.statusCode == 401) {
+            runOnUiThread {
+                clearLocalPairingState()
+                Toast.makeText(
+                    this,
+                    "This phone was disconnected from the relay. Pair again to reconnect.",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+            return
+        }
+        showCopilotSessionError(
+            exception.message ?: fallback,
+            targetPage,
+            sessionId
+        )
+    }
+
+    private fun showCopilotSessionError(
+        message: String,
+        targetPage: Page,
+        sessionId: String? = null
+    ) {
+        runOnUiThread {
+            if (isFinishing || isDestroyed) return@runOnUiThread
+            if (sessionId != null && selectedCopilotSessionId != sessionId) {
+                return@runOnUiThread
+            }
+            when (targetPage) {
+                Page.HOME -> Unit
+                Page.SESSIONS -> {
+                    isLoadingCopilotSessions = false
+                    copilotSessionsError = message
+                }
+                Page.SESSION_DETAIL -> {
+                    isLoadingCopilotSessionDetail = false
+                    isLoadingOlderSessionTasks = false
+                    isContinuingCopilotSession = false
+                    copilotSessionDetailError = message
+                }
+            }
+            render()
+            Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun renderCopilotSessionsPage(content: LinearLayout) {
+        content.addView(
+            actionButton("Back", false) { navigateToPage(Page.HOME) },
+            spacedParams(bottom = 16)
+        )
+        content.addView(
+            label("Copilot sessions", 25f, COLOR_TEXT, bold = true),
+            spacedParams(bottom = 6)
+        )
+        content.addView(
+            label(
+                "Review task history or continue a previous Copilot conversation.",
+                14f,
+                COLOR_MUTED
+            ),
+            spacedParams(bottom = 16)
+        )
+        copilotSessionsError?.let {
+            content.addView(informationCard(it), spacedParams(bottom = 12))
+        }
+        content.addView(
+            actionButton(
+                if (isLoadingCopilotSessions) "Refreshing sessions…" else "Refresh sessions",
+                false
+            ) {
+                loadCopilotSessions()
+            }.apply {
+                isEnabled = !isLoadingCopilotSessions && accessToken != null
+            },
+            spacedParams(bottom = 16)
+        )
+
+        val snapshot = copilotSessions
+        if (snapshot == null) {
+            content.addView(
+                informationCard(
+                    if (isLoadingCopilotSessions) {
+                        "Loading Copilot session history…"
+                    } else {
+                        "Session history has not been loaded yet."
+                    }
+                )
+            )
+            return
+        }
+        if (snapshot.sessions.isEmpty()) {
+            content.addView(
+                informationCard("No Copilot sessions yet. Sessions appear here after your first task.")
+            )
+            return
+        }
+
+        content.addView(
+            label(
+                "${snapshot.totalCount} saved ${if (snapshot.totalCount == 1) "session" else "sessions"}",
+                14f,
+                COLOR_MUTED
+            ),
+            spacedParams(bottom = 10)
+        )
+        snapshot.sessions.forEach { session ->
+            content.addView(
+                buildCopilotSessionSummaryCard(session),
+                spacedParams(bottom = 12)
+            )
+        }
+    }
+
+    private fun buildCopilotSessionSummaryCard(
+        session: CopilotSessionSummary
+    ): LinearLayout {
+        val sessionCard = card()
+        sessionCard.addView(
+            label(
+                if (session.isCurrent) "Current Copilot session" else "Saved Copilot session",
+                17f,
+                COLOR_TEXT,
+                bold = true
+            ),
+            spacedParams(bottom = 6)
+        )
+        sessionCard.addView(
+            label(
+                "${session.taskCount} ${if (session.taskCount == 1) "task" else "tasks"}",
+                13f,
+                COLOR_MUTED
+            ),
+            spacedParams(bottom = 8)
+        )
+        sessionCard.addView(
+            label(session.preview, 14f, COLOR_TEXT),
+            spacedParams(bottom = 8)
+        )
+        sessionCard.addView(
+            label("Started: ${session.startedAt}", 12f, COLOR_MUTED),
+            spacedParams(bottom = 4)
+        )
+        sessionCard.addView(
+            label("Last activity: ${session.lastActivityAt}", 12f, COLOR_MUTED),
+            spacedParams(bottom = 10)
+        )
+        sessionCard.addView(
+            actionButton("View session history", false) {
+                openCopilotSessionDetail(session.sessionId)
+            }
+        )
+        return sessionCard
+    }
+
+    private fun renderCopilotSessionDetailPage(content: LinearLayout) {
+        content.addView(
+            actionButton("Back to sessions", false) {
+                navigateToPage(Page.SESSIONS)
+            },
+            spacedParams(bottom = 16)
+        )
+        content.addView(
+            label("Session history", 25f, COLOR_TEXT, bold = true),
+            spacedParams(bottom = 6)
+        )
+        selectedCopilotSessionId?.let {
+            content.addView(
+                label("Session ID: $it", 12f, COLOR_MUTED),
+                spacedParams(bottom = 12)
+            )
+        }
+
+        copilotSessionDetailError?.let {
+            content.addView(informationCard(it), spacedParams(bottom = 12))
+        }
+
+        val detail = copilotSessionDetail
+        if (detail == null) {
+            content.addView(
+                informationCard(
+                    if (isLoadingCopilotSessionDetail) {
+                        "Loading task history…"
+                    } else {
+                        "Task history is not available."
+                    }
+                ),
+                spacedParams(bottom = 12)
+            )
+            if (!isLoadingCopilotSessionDetail) {
+                selectedCopilotSessionId?.let { sessionId ->
+                    content.addView(
+                        actionButton("Retry", false) {
+                            loadCopilotSessionDetail(sessionId, offset = 0)
+                        }
+                    )
+                }
+            }
+            return
+        }
+
+        content.addView(
+            label(
+                if (detail.isCurrent) {
+                    "This is the current Copilot session."
+                } else {
+                    "This saved conversation is not currently selected."
+                },
+                14f,
+                COLOR_MUTED
+            ),
+            spacedParams(bottom = 6)
+        )
+        content.addView(
+            label(
+                "${detail.totalTaskCount} ${if (detail.totalTaskCount == 1) "task" else "tasks"} in this session",
+                13f,
+                COLOR_MUTED
+            ),
+            spacedParams(bottom = 12)
+        )
+        val taskPending = inbox.activeTask != null || submittedTaskId != null
+        content.addView(
+            actionButton(
+                when {
+                    isContinuingCopilotSession -> "Switching session…"
+                    detail.isCurrent -> "Current session"
+                    else -> "Continue this session"
+                },
+                true
+            ) {
+                continueSelectedCopilotSession(detail.sessionId)
+            }.apply {
+                isEnabled = !isContinuingCopilotSession &&
+                    !isLoading &&
+                    !detail.isCurrent &&
+                    !taskPending
+            },
+            spacedParams(bottom = 8)
+        )
+        if (taskPending && !detail.isCurrent) {
+            content.addView(
+                label(
+                    "Finish or stop the active task before switching sessions.",
+                    13f,
+                    COLOR_MUTED
+                ),
+                spacedParams(bottom = 12)
+            )
+        }
+
+        detail.tasks.forEach { task ->
+            content.addView(buildCopilotSessionTaskCard(task), spacedParams(bottom = 12))
+        }
+        if (detail.hasMore) {
+            content.addView(
+                actionButton(
+                    if (isLoadingOlderSessionTasks) "Loading older tasks…" else "Load older tasks",
+                    false
+                ) {
+                    loadOlderCopilotSessionTasks()
+                }.apply {
+                    isEnabled = !isLoadingOlderSessionTasks
+                },
+                spacedParams(top = 4)
+            )
+        } else if (detail.tasks.isNotEmpty()) {
+            content.addView(
+                label("You are viewing the full session history.", 13f, COLOR_MUTED),
+                spacedParams(top = 4)
+            )
+        }
+    }
+
+    private fun buildCopilotSessionTaskCard(task: CopilotSessionTask): LinearLayout {
+        val taskCard = card()
+        taskCard.addView(
+            label("Task · ${task.status.replace('_', ' ')}", 16f, COLOR_TEXT, bold = true),
+            spacedParams(bottom = 8)
+        )
+        taskCard.addView(
+            label("Instruction", 13f, COLOR_MUTED, bold = true),
+            spacedParams(bottom = 4)
+        )
+        taskCard.addView(label(task.instruction, 14f, COLOR_TEXT), spacedParams(bottom = 8))
+        task.summary?.let { summary ->
+            taskCard.addView(
+                label("Completion summary", 13f, COLOR_MUTED, bold = true),
+                spacedParams(bottom = 4)
+            )
+            taskCard.addView(label(summary, 14f, COLOR_TEXT), spacedParams(bottom = 8))
+        }
+        taskCard.addView(
+            label("Started: ${task.createdAt}", 12f, COLOR_MUTED),
+            spacedParams(bottom = 4)
+        )
+        task.completedAt?.let {
+            taskCard.addView(
+                label("Completed: $it", 12f, COLOR_MUTED),
+                spacedParams(bottom = 8)
+            )
+        }
+        taskCard.addView(
+            label("Copilot output", 13f, COLOR_MUTED, bold = true),
+            spacedParams(bottom = 6, top = 4)
+        )
+        val outputView = TextView(this).apply {
+            text = task.output.ifBlank { "No streamed output was saved for this task." }
+            textSize = 12f
+            setTextColor(Color.WHITE)
+            typeface = Typeface.MONOSPACE
+            setTextIsSelectable(true)
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+            background = roundedBackground(
+                Color.rgb(32, 38, 51),
+                Color.rgb(32, 38, 51),
+                10
+            )
+        }
+        taskCard.addView(outputView)
+        return taskCard
     }
 
     private fun buildConnectionCard(): View {
@@ -671,7 +1313,7 @@ class MainActivity : Activity() {
         card.addView(
             label(
                 copilotSessionStatus
-                    ?: "Tasks run one at a time. Follow-up instructions use the same Copilot session until you close it.",
+                    ?: "Tasks run one at a time. Browse Copilot sessions to review history and continue a saved conversation.",
                 13f,
                 COLOR_MUTED
             ),
@@ -827,6 +1469,20 @@ class MainActivity : Activity() {
         submittedTaskId = null
         stopRequestedTaskId = null
         copilotSessionStatus = null
+        page = Page.HOME
+        copilotSessions = null
+        selectedCopilotSessionId = null
+        copilotSessionDetail = null
+        copilotSessionsError = null
+        copilotSessionDetailError = null
+        isLoadingCopilotSessions = false
+        isLoadingCopilotSessionDetail = false
+        isLoadingOlderSessionTasks = false
+        isContinuingCopilotSession = false
+        homeScrollY = 0
+        copilotSessionsScrollY = 0
+        copilotSessionDetailScrollY = 0
+        contentScrollView = null
         render()
     }
 
@@ -1284,6 +1940,15 @@ class MainActivity : Activity() {
                 runOnUiThread {
                     isLoading = false
                     statusError = null
+                    copilotSessions = copilotSessions?.let { snapshot ->
+                        snapshot.copy(
+                            currentSessionId = null,
+                            sessions = snapshot.sessions.map { session ->
+                                session.copy(isCurrent = false)
+                            }
+                        )
+                    }
+                    copilotSessionDetail = copilotSessionDetail?.copy(isCurrent = false)
                     copilotSessionStatus = if (closed) {
                         "Copilot session closed. The next instruction starts a new session."
                     } else {
