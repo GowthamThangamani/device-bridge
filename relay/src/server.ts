@@ -22,6 +22,7 @@ import { PushService } from "./push.js";
 import { handleMcpRequest } from "./mcp.js";
 
 const PAIRING_CODE_TTL_MS = 10 * 60 * 1000;
+const MCP_CAPABILITY_TTL_MS = 8 * 60 * 60 * 1000;
 const MAX_SCREENSHOT_BYTES = 25 * 1024 * 1024;
 const SCREENSHOT_RETENTION_MS = 24 * 60 * 60 * 1000;
 const HOST_ONLINE_WINDOW_MS = 45_000;
@@ -42,6 +43,10 @@ const pushTokenSchema = z.object({
 const taskSchema = z.object({
   instruction: z.string().trim().min(1).max(20_000),
   controlDesktop: z.boolean().default(false)
+}).strict();
+
+const mcpCapabilitySchema = z.object({
+  commandId: z.string().uuid().optional()
 }).strict();
 
 const answerSchema = z.union([
@@ -88,7 +93,7 @@ const commandProgressSchema = z.object({
     "failed"
   ]),
   message: z.string().trim().min(1).max(500),
-  output: z.string().max(4000).default(""),
+  output: z.string().max(16_000).default(""),
   actions: z.array(z.string().trim().min(1).max(400)).max(12).default([])
 }).strict();
 
@@ -157,6 +162,40 @@ export function createRelayApp(options: RelayAppOptions): express.Express {
         pairingCode: pairing.code,
         pairingExpiresAt: pairing.expiresAt
       });
+    }
+  );
+
+  app.post(
+    "/v1/host/mcp-capability",
+    hostAuth(store),
+    (request, response) => {
+      const parsed = mcpCapabilitySchema.safeParse(request.body ?? {});
+      if (!parsed.success) {
+        response.status(400).json({ message: "Invalid MCP capability request." });
+        return;
+      }
+
+      const token = newBearerToken();
+      const createdAt = new Date();
+      const expiresAt = new Date(
+        createdAt.getTime() + MCP_CAPABILITY_TTL_MS
+      ).toISOString();
+      const created = store.createMcpCapability({
+        id: newId(),
+        hostId: response.locals.hostId as string,
+        commandId: parsed.data.commandId,
+        tokenHash: hashSecret(token),
+        createdAt: createdAt.toISOString(),
+        expiresAt
+      });
+      if (!created) {
+        response.status(409).json({
+          message: "MCP capabilities can only be issued for a running Copilot task."
+        });
+        return;
+      }
+
+      response.status(201).json({ token, expiresAt });
     }
   );
 
@@ -261,6 +300,12 @@ export function createRelayApp(options: RelayAppOptions): express.Express {
       newSessionId: randomUUID(),
       createdAt
     });
+    if (result === "task-active") {
+      response.status(409).json({
+        message: "This phone already has a queued or running task. Wait for it to finish before sending another instruction."
+      });
+      return;
+    }
     if (result === "queue-full") {
       response.status(429).json({ message: "The Windows host has a full task queue." });
       return;
@@ -412,15 +457,24 @@ export function createRelayApp(options: RelayAppOptions): express.Express {
   app.post(
     "/v1/mobile/tasks/:taskId/cancel",
     mobileAuth(store),
-    (request, response) => {
-      const cancelRequested = store.requestCommandCancellation({
+    async (request, response) => {
+      const cancellation = store.requestCommandCancellation({
         id: routeParam(request.params.taskId),
         hostId: response.locals.hostId as string,
-        mobileDeviceId: response.locals.deviceId as string
+        mobileDeviceId: response.locals.deviceId as string,
+        cancelledAt: new Date().toISOString(),
+        eventId: newId()
       });
-      if (!cancelRequested) {
+      if (!cancellation) {
         response.status(409).json({ message: "Task is no longer active." });
         return;
+      }
+      if (cancellation === "cancelled-queued") {
+        await push.sendToHost(
+          store,
+          response.locals.hostId as string,
+          "stuck"
+        );
       }
       response.status(202).json({ cancelRequested: true });
     }
@@ -603,7 +657,7 @@ export function createRelayApp(options: RelayAppOptions): express.Express {
     }
   );
 
-  app.all("/mcp", hostAuth(store), async (request, response) => {
+  app.all("/mcp", mcpAuth(store), async (request, response) => {
     await handleMcpRequest(
       request,
       response,
@@ -671,6 +725,25 @@ function hostAuth(store: RelayStore): RequestHandler {
       return;
     }
     store.markHostSeen(hostId, new Date().toISOString());
+    response.locals.hostId = hostId;
+    next();
+  };
+}
+
+function mcpAuth(store: RelayStore): RequestHandler {
+  return (request, response, next) => {
+    const token = readBearerToken(request);
+    const tokenHash = token ? hashSecret(token) : undefined;
+    const now = new Date().toISOString();
+    const hostId = tokenHash
+      ? store.getHostIdForTokenHash(tokenHash) ??
+        store.getHostIdForMcpCapabilityTokenHash(tokenHash, now)
+      : undefined;
+    if (!hostId) {
+      response.status(401).json({ message: "MCP authorization required." });
+      return;
+    }
+    store.markHostSeen(hostId, now);
     response.locals.hostId = hostId;
     next();
   };

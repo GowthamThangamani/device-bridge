@@ -218,7 +218,7 @@ public partial class MainWindow : Window
         dialog.ShowDialog();
     }
 
-    private void OpenCopilotButton_Click(object sender, RoutedEventArgs e)
+    private async void OpenCopilotButton_Click(object sender, RoutedEventArgs e)
     {
         if (!TryGetWorkspace(out var workspace))
         {
@@ -239,11 +239,24 @@ public partial class MainWindow : Window
         CopilotCliRunner.McpConfigLease? mcpConfig = null;
         try
         {
+            var configuration = _hostConfiguration;
+            string? mcpToken = null;
+            if (configuration is not null)
+            {
+                var relayClient = _relayClient
+                    ?? throw new InvalidOperationException("Relay configuration is unavailable.");
+                var capability = await relayClient.CreateMcpCapabilityAsync(
+                    null,
+                    CancellationToken.None);
+                mcpToken = capability.Token;
+            }
+
             mcpConfig = CopilotCliRunner.CreateMcpConfigLease(
-                _hostConfiguration?.RelayUrl,
-                _hostConfiguration?.HostToken);
+                configuration?.RelayUrl,
+                mcpToken);
+            startInfo.Environment.Remove("OPENAI_API_KEY");
             var command =
-                $"copilot --model {CopilotCliRunner.ModelId} --reasoning-effort {CopilotCliRunner.ReasoningEffort}";
+                $"copilot --model {CopilotCliRunner.ModelId} --reasoning-effort {CopilotCliRunner.ReasoningEffort} --secret-env-vars=OPENAI_API_KEY";
             if (mcpConfig is not null)
             {
                 var configPath = mcpConfig.Path.Replace("'", "''", StringComparison.Ordinal);
@@ -276,6 +289,11 @@ public partial class MainWindow : Window
         {
             mcpConfig?.Dispose();
             AppendLog($"Could not launch Copilot: {exception.Message}");
+        }
+        catch (HttpRequestException exception)
+        {
+            mcpConfig?.Dispose();
+            AppendLog($"Could not create Copilot's mobile communication capability: {exception.Message}");
         }
         catch (IOException exception)
         {
@@ -323,13 +341,24 @@ public partial class MainWindow : Window
 
         try
         {
+            var configuration = _hostConfiguration;
+            HostMcpCapability? capability = null;
+            if (configuration is not null)
+            {
+                var relayClient = _relayClient
+                    ?? throw new InvalidOperationException("Relay configuration is unavailable.");
+                capability = await relayClient.CreateMcpCapabilityAsync(
+                    null,
+                    _runCancellation.Token);
+            }
+
             var result = await _copilotRunner.RunPromptAsync(
                 workspace,
                 copilotPrompt,
                 line => Dispatcher.BeginInvoke(() => AppendLog(line)),
                 _runCancellation.Token,
-                _hostConfiguration?.RelayUrl,
-                _hostConfiguration?.HostToken);
+                configuration?.RelayUrl,
+                capability?.Token);
             var completed = result.ExitCode == 0;
             AppendLog(completed
                 ? "Copilot task completed."
@@ -352,6 +381,14 @@ public partial class MainWindow : Window
         catch (IOException exception)
         {
             AppendLog($"Could not run Copilot: {exception.Message}");
+            await PublishLocalTaskEventAsync(
+                "stuck",
+                "Copilot task failed",
+                "Copilot could not start or complete the task.");
+        }
+        catch (HttpRequestException exception)
+        {
+            AppendLog($"Could not connect to the relay for Copilot: {exception.Message}");
             await PublishLocalTaskEventAsync(
                 "stuck",
                 "Copilot task failed",
@@ -859,18 +896,24 @@ public partial class MainWindow : Window
             var copilotPrompt = PrepareCopilotPrompt(command.Instruction ?? string.Empty);
             var stopwatch = Stopwatch.StartNew();
             AppendLog("Remote Copilot output stream:");
+            var capability = await relayClient.CreateMcpCapabilityAsync(
+                command.Id,
+                runCancellation.Token);
             var result = await _copilotRunner.RunPromptAsync(
                 workspace,
                 copilotPrompt,
                 line => Dispatcher.BeginInvoke(() => AppendLog($"Remote {line}")),
                 runCancellation.Token,
                 configuration.RelayUrl,
-                configuration.HostToken,
+                capability.Token,
                 command.SessionId,
-                onOutputChunk: (_, chunk) =>
+                onOutputChunk: (streamName, chunk) =>
                 {
-                    progress.AppendOutput(chunk);
-                    Dispatcher.BeginInvoke(() => AppendLogChunk(chunk));
+                    var streamedChunk = streamName == "ERR"
+                        ? $"[stderr] {chunk}"
+                        : chunk;
+                    progress.AppendOutput(streamedChunk);
+                    Dispatcher.BeginInvoke(() => AppendLogChunk(streamedChunk));
                 });
             AppendLogChunk(Environment.NewLine);
             AppendLog($"Copilot response arrived in {stopwatch.Elapsed.TotalSeconds:F1}s.");
@@ -888,6 +931,7 @@ public partial class MainWindow : Window
         }
         catch (Exception exception) when (
             exception is ArgumentException or
+            HttpRequestException or
             IOException or
             Win32Exception or
             InvalidOperationException)

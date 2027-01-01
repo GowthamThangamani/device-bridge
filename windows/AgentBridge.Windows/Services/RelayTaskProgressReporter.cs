@@ -7,7 +7,7 @@ namespace AgentBridge.Windows.Services;
 
 public sealed class RelayTaskProgressReporter : IAsyncDisposable
 {
-    private const int MaxOutputLength = 4000;
+    private const int MaxOutputLength = 16_000;
     private const int MaxActions = 12;
     private const int MaxMessageLength = 500;
     private const int MaxActionLength = 400;

@@ -11,6 +11,8 @@ public sealed record CopilotRunResult(int ExitCode, string StandardOutput);
 
 public sealed class CopilotCliRunner
 {
+    private static readonly TimeSpan ProcessStopTimeout = TimeSpan.FromSeconds(10);
+
     public const string ModelId = "gpt-6-luna";
     public const string ReasoningEffort = "max";
     public const int MaxMobileSummaryLength = 1000;
@@ -22,7 +24,7 @@ public sealed class CopilotCliRunner
         Action<string> onOutput,
         CancellationToken cancellationToken,
         string? relayUrl = null,
-        string? hostToken = null,
+        string? mcpToken = null,
         string? sessionId = null,
         string? attachmentPath = null,
         bool disableTools = false,
@@ -52,7 +54,7 @@ public sealed class CopilotCliRunner
             throw new FileNotFoundException("The Copilot attachment file does not exist.", attachmentPath);
         }
 
-        using var mcpConfig = CreateMcpConfigLease(relayUrl, hostToken);
+        using var mcpConfig = CreateMcpConfigLease(relayUrl, mcpToken);
         var runnerScript = Path.Combine(AppContext.BaseDirectory, "scripts", "run-copilot.ps1");
         if (!File.Exists(runnerScript))
         {
@@ -68,6 +70,7 @@ public sealed class CopilotCliRunner
             RedirectStandardOutput = true,
             RedirectStandardError = true
         };
+        startInfo.Environment.Remove("OPENAI_API_KEY");
         startInfo.ArgumentList.Add("-NoLogo");
         startInfo.ArgumentList.Add("-NoProfile");
         startInfo.ArgumentList.Add("-File");
@@ -111,7 +114,11 @@ public sealed class CopilotCliRunner
             onOutput,
             capturedOutput,
             onOutputChunk);
-        var stderrTask = PumpOutputAsync(process.StandardError, "ERR", onOutput);
+        var stderrTask = PumpOutputAsync(
+            process.StandardError,
+            "ERR",
+            onOutput,
+            onOutputChunk: onOutputChunk);
         using var cancellationRegistration = cancellationToken.Register(() =>
         {
             try
@@ -136,7 +143,33 @@ public sealed class CopilotCliRunner
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
-            await process.WaitForExitAsync();
+            if (!process.HasExited)
+            {
+                try
+                {
+                    process.Kill(entireProcessTree: true);
+                }
+                catch (InvalidOperationException)
+                {
+                }
+                catch (Win32Exception exception)
+                {
+                    throw new InvalidOperationException(
+                        "Could not terminate the Copilot process tree after the stop request.",
+                        exception);
+                }
+            }
+
+            try
+            {
+                await process.WaitForExitAsync().WaitAsync(ProcessStopTimeout);
+            }
+            catch (TimeoutException exception)
+            {
+                throw new InvalidOperationException(
+                    "The Copilot process tree did not stop within the allowed time.",
+                    exception);
+            }
             await Task.WhenAll(stdoutTask, stderrTask);
             throw;
         }
@@ -166,16 +199,16 @@ public sealed class CopilotCliRunner
 
     public static McpConfigLease? CreateMcpConfigLease(
         string? relayUrl,
-        string? hostToken)
+        string? mcpToken)
     {
-        if (string.IsNullOrWhiteSpace(relayUrl) && string.IsNullOrWhiteSpace(hostToken))
+        if (string.IsNullOrWhiteSpace(relayUrl) && string.IsNullOrWhiteSpace(mcpToken))
         {
             return null;
         }
-        if (string.IsNullOrWhiteSpace(relayUrl) || string.IsNullOrWhiteSpace(hostToken))
+        if (string.IsNullOrWhiteSpace(relayUrl) || string.IsNullOrWhiteSpace(mcpToken))
         {
             throw new InvalidOperationException(
-                "Relay URL and host token must be configured together.");
+                "Relay URL and scoped MCP token must be configured together.");
         }
 
         var normalizedUrl = RelayHostClient.NormalizeRelayUrl(relayUrl);
@@ -198,7 +231,7 @@ public sealed class CopilotCliRunner
                     url = $"{normalizedUrl}/mcp",
                     headers = new Dictionary<string, string>
                     {
-                        ["Authorization"] = $"Bearer {hostToken}"
+                        ["Authorization"] = $"Bearer {mcpToken}"
                     }
                 }
             }

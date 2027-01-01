@@ -454,8 +454,8 @@ class MainActivity : Activity() {
         if (task.status == "queued" || task.status == "running") {
             val stopRequested = stopRequestedTaskId == task.id
             card.addView(
-                actionButton(if (stopRequested) "Stop requested" else "Stop task", false) {
-                    if (!stopRequested) confirmStopTask(task.id)
+                actionButton(if (stopRequested) "Stopping…" else "Stop task", false) {
+                    if (!stopRequested) stopTask(task.id)
                 }.apply {
                     isEnabled = !isLoading && !stopRequested
                 },
@@ -482,19 +482,6 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun confirmStopTask(taskId: String) {
-        AlertDialog.Builder(this)
-            .setTitle("Stop this task?")
-            .setMessage(
-                "The Windows host will stop the current Copilot task. Any approved-all mode applies only to this task and will end when it stops."
-            )
-            .setNegativeButton("Keep running", null)
-            .setPositiveButton("Stop task") { _, _ ->
-                stopTask(taskId)
-            }
-            .show()
-    }
-
     private fun stopTask(taskId: String) {
         val endpoint = relayUrl
         val token = accessToken
@@ -513,7 +500,8 @@ class MainActivity : Activity() {
                     isLoading = false
                     statusError = null
                     stopRequestedTaskId = taskId
-                    copilotSessionStatus = "Stop requested. The Windows host is stopping the task."
+                    copilotSessionStatus =
+                        "Stop signal sent. The Windows host is stopping the task; existing changes are not undone."
                     render()
                     refreshInbox()
                 }
@@ -572,6 +560,7 @@ class MainActivity : Activity() {
 
     private fun buildTaskCard(): View {
         val card = card()
+        val taskPending = inbox.activeTask != null || submittedTaskId != null
         card.addView(
             label(
                 if (accessToken == null) {
@@ -626,7 +615,7 @@ class MainActivity : Activity() {
         val sendTaskButton = actionButton("Send instruction", true) {
             submitTask(taskDraft)
         }.apply {
-            isEnabled = accessToken != null && !isLoading
+            isEnabled = accessToken != null && !isLoading && !taskPending
         }
         commandActions.addView(
             sendTaskButton,
@@ -655,13 +644,13 @@ class MainActivity : Activity() {
             actionButton("Control Windows desktop", false) {
                 confirmDesktopTask(taskDraft)
             }.apply {
-                isEnabled = accessToken != null && !isLoading
+                isEnabled = accessToken != null && !isLoading && !taskPending
             }
         )
         card.addView(
             label(
                 copilotSessionStatus
-                    ?: "Follow-up instructions use the same Copilot session until you close it. Queued or running tasks will finish after closing.",
+                    ?: "Tasks run one at a time. Follow-up instructions use the same Copilot session until you close it.",
                 13f,
                 COLOR_MUTED
             ),
@@ -860,7 +849,7 @@ class MainActivity : Activity() {
                 val result = CommunicatorApi(endpoint, token).getInbox()
                 runOnUiThread {
                     val trackedTaskFinished =
-                        submittedTaskId != null && result.activeTask == null
+                        submittedTaskId != null && result.activeTask?.id != submittedTaskId
                     val shouldRender =
                         !result.hasSameVisibleContentAs(inbox) ||
                             relayReachable != true ||
@@ -870,13 +859,15 @@ class MainActivity : Activity() {
                     relayReachable = true
                     statusError = null
                     isRefreshingInbox = false
-                    if (submittedTaskId != null &&
-                        (result.activeTask?.id == submittedTaskId || result.activeTask == null)
-                    ) {
-                        submittedTaskId = null
-                    }
                     if (trackedTaskFinished) {
-                        copilotSessionStatus = "Task finished. See Recent activity for the result."
+                        submittedTaskId = null
+                        copilotSessionStatus =
+                            "Task ended. Review Recent activity, then send the next instruction when ready."
+                        Toast.makeText(
+                            this,
+                            "Copilot task ended. Review Recent activity for the result.",
+                            Toast.LENGTH_LONG
+                        ).show()
                     }
                     if (stopRequestedTaskId != null &&
                         result.activeTask?.id != stopRequestedTaskId
@@ -1041,7 +1032,7 @@ class MainActivity : Activity() {
                     submittedTaskId = taskId
                     stopRequestedTaskId = null
                     copilotSessionStatus =
-                        "Task queued. Live Copilot progress appears below; Approve All applies only to the rest of a desktop task."
+                        "Task queued. Live Copilot output appears below. Send the next instruction after it finishes."
                     Toast.makeText(
                         this,
                         if (controlDesktop) {

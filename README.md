@@ -18,13 +18,18 @@ configuration, so it polls for updates while the app is open and does not receiv
    Android stores its token encrypted with Android Keystore. Pairing codes expire after ten minutes;
    one host can pair up to three phones.
 3. The Windows host polls for phone requests. Normal text and MCP tasks use the selected approved
-   workspace and Copilot CLI with `gpt-6-luna` and `max` reasoning effort. Follow-up phone
-   instructions resume the same Copilot CLI session.
-4. The Android app keeps that session open until **Close Copilot session** is tapped. Tasks already
-   queued or running will finish; the next instruction starts a new session.
+   workspace and Copilot CLI with `gpt-6-luna`, `max` reasoning effort, and `--allow-all`.
+   Follow-up phone instructions resume the same Copilot CLI session.
+4. Each phone can have only one queued or running task at a time. When it ends, the relay records
+   the result and the app reports the handoff; the composer is re-enabled for your next instruction.
+   The Android app keeps the session open until **Close Copilot session** is tapped. Tasks already
+   queued or running will finish; after closing, the next instruction starts a new session.
 5. Copilot's final response is returned to the phone's recent activity along with the task status.
-6. Copilot can call the `request_mobile_input` MCP tool and wait up to 30 minutes for a phone
-   response. The `send_mobile_update` tool records completion or stuck updates.
+   Use **Stop task** on the active-task card to terminate the current Copilot process and its child
+   tool processes; queued tasks can also be cancelled before they start.
+6. Copilot can call `request_mobile_input` to ask the paired Android app a concise question and wait
+   up to five minutes. If it expires, the task should continue with a reversible assumption or stop
+   at a safe checkpoint rather than repeat the same question. `send_mobile_update` records updates.
 7. Screenshot requests capture all monitors only when explicitly requested. The relay stores the
    PNG for up to 24 hours; screenshots are limited to 25 MiB and can only be fetched by a paired
    phone for that host.
@@ -35,8 +40,13 @@ configuration, so it polls for updates while the app is open and does not receiv
 
 The mobile API accepts text/MCP tasks, desktop-control tasks, and screenshot requests; it has no
 arbitrary PowerShell or shell-command endpoint. Desktop tasks send only validated, one-at-a-time
-input actions through the visible Windows session. Copilot CLI permissions remain in effect for
-text/MCP tasks, and neither the selected workspace nor desktop controls are an OS sandbox.
+input actions through the visible Windows session. Phone-submitted text/MCP tasks use `--allow-all`,
+which permits all Copilot tools, file paths, and URLs available to the Windows user. The separate
+visible console keeps the CLI's normal interactive permissions and is not part of the phone task
+handoff. CLI child processes do not inherit `OPENAI_API_KEY` and receive scoped MCP tokens; a
+phone-task token is revoked when that task finishes. These measures are not an OS security boundary:
+a same-user process can still access other files and credentials available to that Windows account.
+The selected workspace and desktop controls are not sandboxes.
 
 ## Components
 
@@ -46,8 +56,8 @@ text/MCP tasks, and neither the selected workspace nor desktop controls are an O
   polling, direct Luna desktop planning, live logs, and screenshot upload. Click **View live log**
   for a dark, scrolling view of host activity and planner output.
 - `relay/`: SQLite-backed REST relay and Streamable HTTP MCP server.
-- `scripts/run-copilot.ps1`: invokes the installed `copilot` command with the selected model and
-  optional relay MCP configuration.
+- `scripts/run-copilot.ps1`: invokes the installed `copilot` command with the selected model,
+  allow-all permissions, and optional scoped relay MCP configuration.
 
 The Windows host requires PowerShell 7 (`pwsh.exe`) and the Copilot CLI on `PATH` for text and MCP
 tasks. Desktop-control tasks use the OpenAI API directly and require `OPENAI_API_KEY` in the

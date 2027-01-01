@@ -46,13 +46,13 @@ function createMcpServer(
     {
       title: "Ask the user on Android",
       description:
-        "Send a concise question or choice to the paired Android app and wait for the user's answer. Do not include passwords, tokens, private keys, or other secrets in the question.",
+        "Ask one concise question only when a user decision is necessary. Wait up to five minutes for the paired Android app. If it expires, do not repeat the same question; continue with a low-risk reversible assumption or stop at a safe checkpoint and explain the blocker. Never include passwords, tokens, private keys, or other secrets.",
       inputSchema: {
         title: z.string().trim().min(1).max(120),
         question: z.string().trim().min(1).max(8000),
         choices: z.array(choiceSchema).max(8).optional(),
         allowsFreeText: z.boolean().default(true),
-        timeoutSeconds: z.number().int().min(30).max(1800).default(1800)
+        timeoutSeconds: z.number().int().min(30).max(300).default(300)
       }
     },
     async (

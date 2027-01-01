@@ -16,6 +16,10 @@ public sealed record HostPairingCode(
     string PairingCode,
     DateTimeOffset PairingExpiresAt);
 
+public sealed record HostMcpCapability(
+    string Token,
+    DateTimeOffset ExpiresAt);
+
 public sealed record HostCommand(
     string Id,
     string Kind,
@@ -97,6 +101,27 @@ public sealed class RelayHostClient : IDisposable
             cancellationToken);
         await EnsureSuccessAsync(response, cancellationToken);
         return await ReadJsonAsync<HostPairingCode>(response, cancellationToken);
+    }
+
+    public async Task<HostMcpCapability> CreateMcpCapabilityAsync(
+        string? commandId,
+        CancellationToken cancellationToken)
+    {
+        if (commandId is not null && !Guid.TryParseExact(commandId, "D", out _))
+        {
+            throw new ArgumentException("Command ID must be a UUID.", nameof(commandId));
+        }
+
+        var payload = commandId is null
+            ? "{}"
+            : JsonSerializer.Serialize(new { commandId }, JsonOptions);
+        using var content = new StringContent(payload, Encoding.UTF8, "application/json");
+        using var response = await _httpClient.PostAsync(
+            "v1/host/mcp-capability",
+            content,
+            cancellationToken);
+        await EnsureSuccessAsync(response, cancellationToken);
+        return await ReadJsonAsync<HostMcpCapability>(response, cancellationToken);
     }
 
     public async Task<HostCommand?> GetNextCommandAsync(

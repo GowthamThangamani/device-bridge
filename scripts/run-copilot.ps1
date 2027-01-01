@@ -40,9 +40,13 @@ if ($copilot.CommandType -notin @('Application', 'ExternalScript')) {
 $arguments = @(
     '--model', $Model,
     '--reasoning-effort', $ReasoningEffort,
+    '--secret-env-vars=OPENAI_API_KEY',
     '--silent',
     '--stream', 'on'
 )
+if (-not $DisableTools) {
+    $arguments += '--allow-all'
+}
 if ($SessionId) {
     $arguments += @('--session-id', $SessionId)
 }

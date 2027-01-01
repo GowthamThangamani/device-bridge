@@ -202,6 +202,14 @@ export class RelayStore {
         completed_at TEXT,
         cancel_requested INTEGER NOT NULL DEFAULT 0
       );
+      CREATE TABLE IF NOT EXISTS mcp_capabilities (
+        id TEXT PRIMARY KEY,
+        host_id TEXT NOT NULL REFERENCES hosts(id) ON DELETE CASCADE,
+        command_id TEXT REFERENCES commands(id) ON DELETE CASCADE,
+        token_hash TEXT NOT NULL UNIQUE,
+        created_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS command_progress (
         command_id TEXT PRIMARY KEY REFERENCES commands(id) ON DELETE CASCADE,
         phase TEXT NOT NULL,
@@ -242,6 +250,8 @@ export class RelayStore {
         ON mobile_requests(host_id, status, expires_at);
       CREATE INDEX IF NOT EXISTS ix_commands_host_status
         ON commands(host_id, status, created_at);
+      CREATE INDEX IF NOT EXISTS ix_mcp_capabilities_expiry
+        ON mcp_capabilities(expires_at);
       CREATE INDEX IF NOT EXISTS ix_activity_events_host_created
         ON activity_events(host_id, created_at);
       CREATE INDEX IF NOT EXISTS ix_screenshots_expiry
@@ -404,6 +414,67 @@ export class RelayStore {
     )?.id;
   }
 
+  createMcpCapability(input: {
+    id: string;
+    hostId: string;
+    commandId?: string;
+    tokenHash: string;
+    createdAt: string;
+    expiresAt: string;
+  }): boolean {
+    const transaction = this.database.transaction(() => {
+      this.database
+        .prepare("DELETE FROM mcp_capabilities WHERE expires_at <= ?")
+        .run(input.createdAt);
+
+      if (input.commandId) {
+        const command = this.getRow<{ id: string }>(
+          `SELECT id FROM commands
+           WHERE id = ? AND host_id = ? AND kind = 'copilot' AND status = 'running'`,
+          input.commandId,
+          input.hostId
+        );
+        if (!command) return false;
+      }
+
+      this.database
+        .prepare(
+          `INSERT INTO mcp_capabilities
+            (id, host_id, command_id, token_hash, created_at, expires_at)
+           VALUES (?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          input.id,
+          input.hostId,
+          input.commandId ?? null,
+          input.tokenHash,
+          input.createdAt,
+          input.expiresAt
+        );
+      return true;
+    });
+    return transaction();
+  }
+
+  getHostIdForMcpCapabilityTokenHash(
+    tokenHash: string,
+    now: string
+  ): string | undefined {
+    return this.getRow<{ host_id: string }>(
+      `SELECT capability.host_id
+       FROM mcp_capabilities capability
+       LEFT JOIN commands command ON command.id = capability.command_id
+       WHERE capability.token_hash = ? AND capability.expires_at > ?
+         AND (
+           capability.command_id IS NULL OR
+           (command.id IS NOT NULL AND command.host_id = capability.host_id
+             AND command.kind = 'copilot' AND command.status = 'running')
+         )`,
+      tokenHash,
+      now
+    )?.host_id;
+  }
+
   getMobileDeviceForTokenHash(
     tokenHash: string
   ): { id: string; hostId: string } | undefined {
@@ -453,8 +524,17 @@ export class RelayStore {
     kind?: "copilot" | "desktop";
     newSessionId: string;
     createdAt: string;
-  }): "created" | "queue-full" {
+  }): "created" | "queue-full" | "task-active" {
     const transaction = this.database.transaction(() => {
+      const activeForDevice = this.getRow<QueueCountRow>(
+        `SELECT COUNT(*) AS count FROM commands
+         WHERE host_id = ? AND mobile_device_id = ?
+           AND kind IN ('copilot', 'desktop') AND status IN ('queued', 'running')`,
+        input.hostId,
+        input.mobileDeviceId
+      );
+      if ((activeForDevice?.count ?? 0) > 0) return "task-active";
+
       const pending = this.getRow<QueueCountRow>(
         "SELECT COUNT(*) AS count FROM commands WHERE host_id = ? AND status IN ('queued', 'running')",
         input.hostId
@@ -617,15 +697,69 @@ export class RelayStore {
     id: string;
     hostId: string;
     mobileDeviceId: string;
-  }): boolean {
-    const result = this.database
-      .prepare(
-        `UPDATE commands SET cancel_requested = 1
+    cancelledAt: string;
+    eventId: string;
+  }): "cancelled-queued" | "requested-running" | false {
+    const transaction = this.database.transaction(() => {
+      const command = this.getRow<{
+        kind: "copilot" | "desktop";
+        status: "queued" | "running";
+      }>(
+        `SELECT kind, status FROM commands
          WHERE id = ? AND host_id = ? AND mobile_device_id = ?
-           AND kind IN ('copilot', 'desktop') AND status IN ('queued', 'running')`
-      )
-      .run(input.id, input.hostId, input.mobileDeviceId);
-    return result.changes === 1;
+           AND kind IN ('copilot', 'desktop') AND status IN ('queued', 'running')`,
+        input.id,
+        input.hostId,
+        input.mobileDeviceId
+      );
+      if (!command) return false;
+
+      if (command.status === "running") {
+        const updated = this.database
+          .prepare(
+            `UPDATE commands SET cancel_requested = 1
+             WHERE id = ? AND host_id = ? AND mobile_device_id = ? AND status = 'running'`
+          )
+          .run(input.id, input.hostId, input.mobileDeviceId);
+        return updated.changes === 1 ? "requested-running" : false;
+      }
+
+      const summary = "Task was stopped before the Windows host started it.";
+      const updated = this.database
+        .prepare(
+          `UPDATE commands
+           SET status = 'failed', summary = ?, completed_at = ?
+           WHERE id = ? AND host_id = ? AND mobile_device_id = ? AND status = 'queued'`
+        )
+        .run(
+          summary,
+          input.cancelledAt,
+          input.id,
+          input.hostId,
+          input.mobileDeviceId
+        );
+      if (updated.changes !== 1) return false;
+
+      this.database
+        .prepare(
+          `UPDATE command_progress
+           SET phase = 'failed', message = ?, updated_at = ?
+           WHERE command_id = ?`
+        )
+        .run(summary, input.cancelledAt, input.id);
+      this.insertEvent({
+        id: input.eventId,
+        hostId: input.hostId,
+        title: command.kind === "copilot"
+          ? "Copilot task stopped"
+          : "Desktop task stopped",
+        summary,
+        kind: "stuck",
+        createdAt: input.cancelledAt
+      });
+      return "cancelled-queued";
+    });
+    return transaction();
   }
 
   finishCommand(input: {
@@ -660,6 +794,10 @@ export class RelayStore {
           input.hostId
         );
       if (updated.changes !== 1) return false;
+
+      this.database
+        .prepare("DELETE FROM mcp_capabilities WHERE command_id = ?")
+        .run(input.id);
 
       this.insertEvent({
         id: input.eventId,

@@ -148,6 +148,152 @@ test("pairs a phone once and processes a queued Copilot task", async (t) => {
   assert.equal(snapshot.recentEvents[0].summary, "Copilot completed the task.");
 });
 
+test("requires a task to finish before the phone can submit its next prompt", async (t) => {
+  const { baseUrl } = await createFixture(t);
+  const host = await registerHost(baseUrl);
+  const phone = await pairPhone(baseUrl, host.pairingCode);
+  const submitTask = (instruction) => fetch(`${baseUrl}/v1/mobile/tasks`, {
+    method: "POST",
+    headers: {
+      ...authHeaders(phone.accessToken),
+      "content-type": "application/json"
+    },
+    body: JSON.stringify({ instruction })
+  });
+
+  const first = await submitTask("Complete the first job.");
+  assert.equal(first.status, 202);
+  const firstTaskId = (await first.json()).taskId;
+  const rejected = await submitTask("Start the second job.");
+  assert.equal(rejected.status, 409);
+
+  const claimed = await fetch(`${baseUrl}/v1/host/commands/next`, {
+    headers: authHeaders(host.hostToken)
+  });
+  const firstCommand = (await claimed.json()).command;
+  assert.equal(firstCommand.id, firstTaskId);
+  const finished = await fetch(
+    `${baseUrl}/v1/host/commands/${firstTaskId}/result`,
+    {
+      method: "POST",
+      headers: {
+        ...authHeaders(host.hostToken),
+        "content-type": "application/json"
+      },
+      body: JSON.stringify({ status: "completed", summary: "First job done." })
+    }
+  );
+  assert.equal(finished.status, 200);
+
+  const second = await submitTask("Start the second job.");
+  assert.equal(second.status, 202);
+  const secondTaskId = (await second.json()).taskId;
+  const next = await fetch(`${baseUrl}/v1/host/commands/next`, {
+    headers: authHeaders(host.hostToken)
+  });
+  const secondCommand = (await next.json()).command;
+  assert.equal(secondCommand.id, secondTaskId);
+  assert.equal(secondCommand.sessionId, firstCommand.sessionId);
+});
+
+test("phone stop signal reaches running tasks and cancels queued tasks before start", async (t) => {
+  const { baseUrl, store } = await createFixture(t);
+  const host = await registerHost(baseUrl);
+  const phone = await pairPhone(baseUrl, host.pairingCode);
+  const secondPairing = await fetch(`${baseUrl}/v1/host/pairing`, {
+    method: "POST",
+    headers: {
+      ...authHeaders(host.hostToken),
+      "content-type": "application/json"
+    },
+    body: "{}"
+  });
+  const secondPhone = await pairPhone(
+    baseUrl,
+    (await secondPairing.json()).pairingCode,
+    "Second phone"
+  );
+  const submitTask = async (accessToken, instruction) => {
+    const response = await fetch(`${baseUrl}/v1/mobile/tasks`, {
+      method: "POST",
+      headers: {
+        ...authHeaders(accessToken),
+        "content-type": "application/json"
+      },
+      body: JSON.stringify({ instruction })
+    });
+    assert.equal(response.status, 202);
+    return (await response.json()).taskId;
+  };
+  const runningTaskId = await submitTask(phone.accessToken, "Run the first task.");
+  const queuedTaskId = await submitTask(secondPhone.accessToken, "Run the second task.");
+  const claimed = await fetch(`${baseUrl}/v1/host/commands/next`, {
+    headers: authHeaders(host.hostToken)
+  });
+  assert.equal((await claimed.json()).command.id, runningTaskId);
+
+  const stopRunning = await fetch(
+    `${baseUrl}/v1/mobile/tasks/${runningTaskId}/cancel`,
+    {
+      method: "POST",
+      headers: authHeaders(phone.accessToken)
+    }
+  );
+  assert.equal(stopRunning.status, 202);
+
+  const progress = await fetch(
+    `${baseUrl}/v1/host/commands/${runningTaskId}/progress`,
+    {
+      method: "POST",
+      headers: {
+        ...authHeaders(host.hostToken),
+        "content-type": "application/json"
+      },
+      body: JSON.stringify({
+        phase: "cancelling",
+        message: "Stopping after phone request.",
+        output: "",
+        actions: []
+      })
+    }
+  );
+  assert.deepEqual(await progress.json(), {
+    updated: true,
+    cancelRequested: true
+  });
+
+  const stoppedResult = await fetch(
+    `${baseUrl}/v1/host/commands/${runningTaskId}/result`,
+    {
+      method: "POST",
+      headers: {
+        ...authHeaders(host.hostToken),
+        "content-type": "application/json"
+      },
+      body: JSON.stringify({ status: "failed", summary: "Stopped from phone." })
+    }
+  );
+  assert.equal(stoppedResult.status, 200);
+
+  const stopQueued = await fetch(
+    `${baseUrl}/v1/mobile/tasks/${queuedTaskId}/cancel`,
+    {
+      method: "POST",
+      headers: authHeaders(secondPhone.accessToken)
+    }
+  );
+  assert.equal(stopQueued.status, 202);
+
+  const next = await fetch(`${baseUrl}/v1/host/commands/next`, {
+    headers: authHeaders(host.hostToken)
+  });
+  assert.equal((await next.json()).command, null);
+  assert.ok(
+    store.getRecentEvents(host.hostId, secondPhone.deviceId)
+      .some((event) => event.summary.includes("stopped before the Windows host started"))
+  );
+});
+
 test("streams desktop progress, accepts phone cancellation, and clears local activity", async (t) => {
   const { baseUrl } = await createFixture(t);
   const host = await registerHost(baseUrl);
@@ -317,6 +463,20 @@ test("reuses a mobile Copilot session until the phone closes it", async (t) => {
     assert.equal(command.id, taskId);
     return command;
   };
+  const finishTask = async (taskId) => {
+    const response = await fetch(
+      `${baseUrl}/v1/host/commands/${taskId}/result`,
+      {
+        method: "POST",
+        headers: {
+          ...authHeaders(host.hostToken),
+          "content-type": "application/json"
+        },
+        body: JSON.stringify({ status: "completed", summary: "Task complete." })
+      }
+    );
+    assert.equal(response.status, 200);
+  };
 
   const firstTask = await submitTask("Inspect the project.");
   const firstCommand = await claimTask(firstTask.taskId);
@@ -324,10 +484,12 @@ test("reuses a mobile Copilot session until the phone closes it", async (t) => {
     firstCommand.sessionId,
     /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
   );
+  await finishTask(firstTask.taskId);
 
   const secondTask = await submitTask("Continue with the next step.");
   const secondCommand = await claimTask(secondTask.taskId);
   assert.equal(secondCommand.sessionId, firstCommand.sessionId);
+  await finishTask(secondTask.taskId);
 
   const unauthenticatedClose = await fetch(
     `${baseUrl}/v1/mobile/session/close`,
@@ -371,6 +533,20 @@ test("queues desktop-control tasks only when the phone explicitly requests them"
     assert.equal(response.status, 200);
     return (await response.json()).command;
   };
+  const finishTask = async (taskId) => {
+    const response = await fetch(
+      `${baseUrl}/v1/host/commands/${taskId}/result`,
+      {
+        method: "POST",
+        headers: {
+          ...authHeaders(host.hostToken),
+          "content-type": "application/json"
+        },
+        body: JSON.stringify({ status: "completed", summary: "Task complete." })
+      }
+    );
+    assert.equal(response.status, 200);
+  };
 
   const desktopTask = await submitTask("Open the calculator.", true);
   const desktopCommand = await claimTask();
@@ -381,6 +557,7 @@ test("queues desktop-control tasks only when the phone explicitly requests them"
     desktopCommand.sessionId,
     /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
   );
+  await finishTask(desktopTask.taskId);
 
   const regularTask = await submitTask("Review a file.", false);
   const regularCommand = await claimTask();
@@ -627,6 +804,174 @@ test("keeps the MCP request open until the paired phone answers", async (t) => {
     const result = await answerPromise;
     assert.notEqual(result.isError, true);
     assert.equal(result.content[0].text, "Continue");
+  } finally {
+    await client.close();
+  }
+});
+
+test("rejects mobile MCP questions that exceed the five-minute wait", async (t) => {
+  const { baseUrl } = await createFixture(t);
+  const host = await registerHost(baseUrl);
+  const client = new Client({ name: "timeout-limit-test", version: "1.0.0" });
+  const transport = new StreamableHTTPClientTransport(
+    new URL(`${baseUrl}/mcp`),
+    { requestInit: { headers: authHeaders(host.hostToken) } }
+  );
+  await client.connect(transport);
+
+  try {
+    const result = await client.callTool({
+      name: "request_mobile_input",
+      arguments: {
+        title: "Choose an approach",
+        question: "Should I continue?",
+        timeoutSeconds: 301
+      }
+    });
+    assert.equal(result.isError, true);
+  } finally {
+    await client.close();
+  }
+});
+
+test("task-scoped MCP capability expires when the Copilot task completes", async (t) => {
+  const { baseUrl } = await createFixture(t);
+  const host = await registerHost(baseUrl);
+  const phone = await pairPhone(baseUrl, host.pairingCode);
+  const queued = await fetch(`${baseUrl}/v1/mobile/tasks`, {
+    method: "POST",
+    headers: {
+      ...authHeaders(phone.accessToken),
+      "content-type": "application/json"
+    },
+    body: JSON.stringify({ instruction: "Ask before choosing an approach." })
+  });
+  assert.equal(queued.status, 202);
+  const { taskId } = await queued.json();
+
+  const claimed = await fetch(`${baseUrl}/v1/host/commands/next`, {
+    headers: authHeaders(host.hostToken)
+  });
+  assert.equal((await claimed.json()).command.id, taskId);
+
+  const issued = await fetch(`${baseUrl}/v1/host/mcp-capability`, {
+    method: "POST",
+    headers: {
+      ...authHeaders(host.hostToken),
+      "content-type": "application/json"
+    },
+    body: JSON.stringify({ commandId: taskId })
+  });
+  assert.equal(issued.status, 201);
+  const { token } = await issued.json();
+
+  const hostEndpoint = await fetch(`${baseUrl}/v1/host/commands/next`, {
+    headers: authHeaders(token)
+  });
+  assert.equal(hostEndpoint.status, 401);
+
+  const client = new Client({ name: "scoped-mcp-test", version: "1.0.0" });
+  const transport = new StreamableHTTPClientTransport(
+    new URL(`${baseUrl}/mcp`),
+    { requestInit: { headers: authHeaders(token) } }
+  );
+  await client.connect(transport);
+
+  try {
+    const answerPromise = client.callTool({
+      name: "request_mobile_input",
+      arguments: {
+        title: "Choose an approach",
+        question: "Should I update the existing implementation?",
+        choices: [{ id: "yes", label: "Yes" }],
+        allowsFreeText: false,
+        timeoutSeconds: 30
+      }
+    });
+
+    let question;
+    for (let attempt = 0; attempt < 80 && !question; attempt += 1) {
+      const inbox = await fetch(`${baseUrl}/v1/mobile/inbox`, {
+        headers: authHeaders(phone.accessToken)
+      });
+      question = (await inbox.json()).pendingRequests[0];
+      if (!question) {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+    }
+    assert.ok(question, "MCP question should appear in the phone inbox");
+
+    const answer = await fetch(
+      `${baseUrl}/v1/mobile/requests/${question.id}/answer`,
+      {
+        method: "POST",
+        headers: {
+          ...authHeaders(phone.accessToken),
+          "content-type": "application/json"
+        },
+        body: JSON.stringify({ choiceId: "yes" })
+      }
+    );
+    assert.equal(answer.status, 200);
+    assert.equal((await answerPromise).content[0].text, "Yes");
+
+    const completed = await fetch(
+      `${baseUrl}/v1/host/commands/${taskId}/result`,
+      {
+        method: "POST",
+        headers: {
+          ...authHeaders(host.hostToken),
+          "content-type": "application/json"
+        },
+        body: JSON.stringify({ status: "completed", summary: "Task complete." })
+      }
+    );
+    assert.equal(completed.status, 200);
+  } finally {
+    await client.close();
+  }
+
+  const revoked = await fetch(`${baseUrl}/mcp`, {
+    headers: authHeaders(token)
+  });
+  assert.equal(revoked.status, 401);
+});
+
+test("host can issue an unbound MCP capability for a local Copilot session", async (t) => {
+  const { baseUrl, store } = await createFixture(t);
+  const host = await registerHost(baseUrl);
+  const phone = await pairPhone(baseUrl, host.pairingCode);
+  const issued = await fetch(`${baseUrl}/v1/host/mcp-capability`, {
+    method: "POST",
+    headers: {
+      ...authHeaders(host.hostToken),
+      "content-type": "application/json"
+    },
+    body: "{}"
+  });
+  assert.equal(issued.status, 201);
+  const { token } = await issued.json();
+
+  const client = new Client({ name: "local-scoped-mcp-test", version: "1.0.0" });
+  const transport = new StreamableHTTPClientTransport(
+    new URL(`${baseUrl}/mcp`),
+    { requestInit: { headers: authHeaders(token) } }
+  );
+  await client.connect(transport);
+  try {
+    const update = await client.callTool({
+      name: "send_mobile_update",
+      arguments: {
+        kind: "completed",
+        title: "Local task complete",
+        summary: "The local Copilot task completed."
+      }
+    });
+    assert.notEqual(update.isError, true);
+    assert.ok(
+      store.getRecentEvents(host.hostId, phone.deviceId)
+        .some((event) => event.title === "Local task complete")
+    );
   } finally {
     await client.close();
   }
