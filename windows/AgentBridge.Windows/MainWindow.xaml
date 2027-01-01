@@ -74,6 +74,13 @@
                                    Margin="0,3,0,0"
                                    FontSize="13"
                                    Foreground="#66718A" />
+                        <Button x:Name="ManagePairedPhonesButton"
+                                Content="Manage paired phones"
+                                Margin="0,8,0,0"
+                                Padding="8,4"
+                                HorizontalAlignment="Left"
+                                IsEnabled="False"
+                                Click="ManagePairedPhonesButton_Click" />
                     </StackPanel>
                     <TextBlock x:Name="ModelProfileText"
                                Grid.Column="1"

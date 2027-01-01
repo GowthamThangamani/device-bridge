@@ -228,7 +228,9 @@ export function createRelayApp(options: RelayAppOptions): express.Express {
         return;
       }
       if (pairing.kind === "device-limit") {
-        response.status(409).json({ message: "This host has the maximum number of paired phones." });
+        response.status(409).json({
+          message: "This host has reached its limit of 3 paired phone registrations. Disconnect a phone or remove an inactive pairing from the Windows host."
+        });
         return;
       }
 
@@ -250,6 +252,18 @@ export function createRelayApp(options: RelayAppOptions): express.Express {
       recentEvents: store.getRecentEvents(hostId, mobileDeviceId),
       activeTask: store.getActiveTaskProgress(hostId, mobileDeviceId) ?? null
     });
+  });
+
+  app.delete("/v1/mobile/device", mobileAuth(store), (_request, response) => {
+    const removed = store.removeMobileDevice(
+      response.locals.hostId as string,
+      response.locals.deviceId as string
+    );
+    if (!removed) {
+      response.status(404).json({ message: "Paired phone was not found." });
+      return;
+    }
+    response.json({ disconnected: true });
   });
 
   app.post("/v1/mobile/activity/clear", mobileAuth(store), (_request, response) => {
@@ -381,6 +395,22 @@ export function createRelayApp(options: RelayAppOptions): express.Express {
     }));
     response.json({ mobileDevices });
   });
+
+  app.delete(
+    "/v1/host/mobile-devices/:deviceId",
+    hostAuth(store),
+    (request, response) => {
+      const removed = store.removeMobileDevice(
+        response.locals.hostId as string,
+        routeParam(request.params.deviceId)
+      );
+      if (!removed) {
+        response.status(404).json({ message: "Paired phone was not found." });
+        return;
+      }
+      response.json({ disconnected: true });
+    }
+  );
 
   app.get("/v1/host/commands/next", hostAuth(store), (request, response) => {
     const command = store.claimNextCommand(

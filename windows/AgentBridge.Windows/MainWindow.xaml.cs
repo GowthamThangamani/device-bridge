@@ -665,10 +665,20 @@ public partial class MainWindow : Window
             .Where(device => device.Online)
             .Select(device => device.DeviceName)
             .ToArray();
+        var inactiveCount = devices.Count - activePhones.Length;
+        var pairedLabel = devices.Count == 1
+            ? "paired registration"
+            : "paired registrations";
+        var inactiveLabel = inactiveCount == 1
+            ? "inactive paired registration"
+            : "inactive paired registrations";
         if (activePhones.Length > 0)
         {
+            var inactiveSummary = inactiveCount == 0
+                ? $"; {devices.Count} {pairedLabel}"
+                : $"; {inactiveCount} {inactiveLabel}";
             PairedPhoneStatusText.Text =
-                $"Phone app active: {string.Join(", ", activePhones)}";
+                $"Phone app active: {string.Join(", ", activePhones)}{inactiveSummary}";
             return;
         }
 
@@ -678,8 +688,217 @@ public partial class MainWindow : Window
             .DefaultIfEmpty()
             .Max();
         PairedPhoneStatusText.Text = lastSeen == default
-            ? "Paired phone app has not checked in yet."
-            : $"Paired phone app inactive; last seen {lastSeen.ToLocalTime():g}.";
+            ? $"{devices.Count} {pairedLabel}; none currently active or checked in."
+            : $"{devices.Count} {pairedLabel}; none currently active. Last seen {lastSeen.ToLocalTime():g}.";
+    }
+
+    private async void ManagePairedPhonesButton_Click(object sender, RoutedEventArgs e)
+    {
+        var relayClient = _relayClient;
+        if (relayClient is null)
+        {
+            MessageBox.Show(
+                this,
+                "Connect this Windows host to the relay before managing paired phones.",
+                "Device Bridge",
+                MessageBoxButton.OK,
+                MessageBoxImage.Information);
+            return;
+        }
+
+        ManagePairedPhonesButton.IsEnabled = false;
+        try
+        {
+            var status = await relayClient.GetHostStatusAsync(CancellationToken.None);
+            ShowPairedPhonesDialog(relayClient, status.MobileDevices);
+        }
+        catch (Exception exception) when (
+            exception is HttpRequestException or
+            IOException or
+            JsonException or
+            InvalidOperationException or
+            OperationCanceledException)
+        {
+            AppendLog($"Could not load paired phones: {exception.Message}");
+            MessageBox.Show(
+                this,
+                $"Could not load paired phones. {exception.Message}",
+                "Device Bridge",
+                MessageBoxButton.OK,
+                MessageBoxImage.Error);
+        }
+        finally
+        {
+            ManagePairedPhonesButton.IsEnabled =
+                _relayClient is not null && _relayStatusState == RelayStatusState.Connected;
+        }
+    }
+
+    private void ShowPairedPhonesDialog(
+        RelayHostClient relayClient,
+        IReadOnlyList<PairedDeviceStatus> pairedDevices)
+    {
+        var dialog = new Window
+        {
+            Title = "Manage paired phones",
+            Width = 600,
+            Height = 430,
+            Owner = this,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            ResizeMode = ResizeMode.CanResize,
+            Background = Brushes.White
+        };
+        var root = new DockPanel { Margin = new Thickness(18) };
+        var explanation = new TextBlock
+        {
+            Text = "Inactive registrations still count toward the three-phone limit. Remove only devices you no longer use.",
+            TextWrapping = TextWrapping.Wrap,
+            Foreground = new SolidColorBrush(Color.FromRgb(102, 113, 138)),
+            Margin = new Thickness(0, 0, 0, 12)
+        };
+        DockPanel.SetDock(explanation, Dock.Top);
+        root.Children.Add(explanation);
+
+        var buttons = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            HorizontalAlignment = HorizontalAlignment.Right,
+            Margin = new Thickness(0, 12, 0, 0)
+        };
+        var disconnectButton = new Button
+        {
+            Content = "Disconnect selected phone",
+            MinWidth = 180,
+            Padding = new Thickness(10, 6, 10, 6),
+            IsEnabled = false,
+            Margin = new Thickness(0, 0, 8, 0)
+        };
+        var closeButton = new Button
+        {
+            Content = "Close",
+            MinWidth = 80,
+            Padding = new Thickness(10, 6, 10, 6),
+            IsDefault = true,
+            IsCancel = true
+        };
+        buttons.Children.Add(disconnectButton);
+        buttons.Children.Add(closeButton);
+        DockPanel.SetDock(buttons, Dock.Bottom);
+        root.Children.Add(buttons);
+
+        var deviceList = new ListBox
+        {
+            BorderBrush = new SolidColorBrush(Color.FromRgb(226, 230, 238)),
+            BorderThickness = new Thickness(1),
+            HorizontalContentAlignment = HorizontalAlignment.Stretch
+        };
+        root.Children.Add(deviceList);
+        dialog.Content = root;
+
+        var currentDevices = pairedDevices.ToList();
+        void RefreshDeviceList()
+        {
+            deviceList.Items.Clear();
+            if (currentDevices.Count == 0)
+            {
+                deviceList.Items.Add(new ListBoxItem
+                {
+                    Content = "No paired phones.",
+                    IsEnabled = false,
+                    Padding = new Thickness(10)
+                });
+                disconnectButton.IsEnabled = false;
+                return;
+            }
+
+            foreach (var device in currentDevices)
+            {
+                var pairedAt = device.CreatedAt.HasValue
+                    ? device.CreatedAt.Value.ToLocalTime().ToString("g")
+                    : "unknown";
+                var lastSeen = device.LastSeenAt.HasValue
+                    ? device.LastSeenAt.Value.ToLocalTime().ToString("g")
+                    : "never checked in";
+                var status = device.Online ? "Active" : "Inactive";
+                var idSuffix = device.DeviceId.Length > 8
+                    ? device.DeviceId[^8..]
+                    : device.DeviceId;
+                var item = new ListBoxItem
+                {
+                    Content = new TextBlock
+                    {
+                        Text = $"{device.DeviceName} ({device.Platform}) — {status}\nPaired: {pairedAt} · Last seen: {lastSeen} · ID ...{idSuffix}",
+                        TextWrapping = TextWrapping.Wrap
+                    },
+                    Padding = new Thickness(10),
+                    Margin = new Thickness(0, 0, 0, 4),
+                    Tag = device
+                };
+                deviceList.Items.Add(item);
+            }
+            disconnectButton.IsEnabled = false;
+        }
+
+        deviceList.SelectionChanged += (_, _) =>
+        {
+            disconnectButton.IsEnabled =
+                deviceList.SelectedItem is ListBoxItem { Tag: PairedDeviceStatus };
+        };
+        disconnectButton.Click += async (_, _) =>
+        {
+            if (deviceList.SelectedItem is not ListBoxItem selectedItem ||
+                selectedItem.Tag is not PairedDeviceStatus selectedDevice)
+            {
+                return;
+            }
+
+            var confirmation = MessageBox.Show(
+                dialog,
+                $"Disconnect {selectedDevice.DeviceName} from this host? It will need to scan a new pairing QR code to reconnect.",
+                "Confirm disconnection",
+                MessageBoxButton.YesNo,
+                MessageBoxImage.Warning);
+            if (confirmation != MessageBoxResult.Yes)
+            {
+                return;
+            }
+
+            disconnectButton.IsEnabled = false;
+            try
+            {
+                await relayClient.UnpairMobileDeviceAsync(
+                    selectedDevice.DeviceId,
+                    CancellationToken.None);
+                currentDevices.RemoveAll(
+                    device => device.DeviceId == selectedDevice.DeviceId);
+                UpdatePairedPhoneStatus(currentDevices);
+                RefreshDeviceList();
+                AppendLog("Disconnected one paired phone from this host.");
+            }
+            catch (Exception exception) when (
+                exception is HttpRequestException or
+                IOException or
+                JsonException or
+                InvalidOperationException or
+                OperationCanceledException)
+            {
+                AppendLog($"Could not disconnect the selected phone: {exception.Message}");
+                MessageBox.Show(
+                    dialog,
+                    $"Could not disconnect the selected phone. {exception.Message}",
+                    "Device Bridge",
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Error);
+            }
+            finally
+            {
+                disconnectButton.IsEnabled =
+                    deviceList.SelectedItem is ListBoxItem { Tag: PairedDeviceStatus };
+            }
+        };
+
+        RefreshDeviceList();
+        dialog.ShowDialog();
     }
 
     private void ShowPairingCode(string pairingCode, DateTimeOffset expiresAt)
@@ -1729,6 +1948,8 @@ public partial class MainWindow : Window
 
     private void UpdateHostStatus()
     {
+        ManagePairedPhonesButton.IsEnabled =
+            _relayClient is not null && _relayStatusState == RelayStatusState.Connected;
         if (_hostConfiguration is null)
         {
             HostStatusText.Text = "Relay not configured";

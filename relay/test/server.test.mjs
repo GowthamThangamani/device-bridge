@@ -435,6 +435,92 @@ test("reports recent host and phone activity", async (t) => {
   const updatedStatus = await afterPhoneActivity.json();
   assert.equal(updatedStatus.mobileDevices[0].online, true);
   assert.equal(updatedStatus.mobileDevices[0].deviceName, "Test phone");
+  assert.equal(typeof updatedStatus.mobileDevices[0].createdAt, "string");
+});
+
+test("paired phone registrations can be revoked to free pairing slots", async (t) => {
+  const { baseUrl } = await createFixture(t);
+  const host = await registerHost(baseUrl);
+  const phones = [];
+  let pairingCode = host.pairingCode;
+
+  for (let index = 0; index < 3; index += 1) {
+    if (index > 0) {
+      const nextCode = await fetch(`${baseUrl}/v1/host/pairing`, {
+        method: "POST",
+        headers: authHeaders(host.hostToken)
+      });
+      assert.equal(nextCode.status, 200);
+      pairingCode = (await nextCode.json()).pairingCode;
+    }
+    phones.push(await pairPhone(baseUrl, pairingCode, `Test phone ${index + 1}`));
+  }
+
+  const replacementCodeResponse = await fetch(`${baseUrl}/v1/host/pairing`, {
+    method: "POST",
+    headers: authHeaders(host.hostToken)
+  });
+  assert.equal(replacementCodeResponse.status, 200);
+  const replacementCode = (await replacementCodeResponse.json()).pairingCode;
+  const limitedPair = await fetch(`${baseUrl}/v1/mobile/pair`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      pairingCode: replacementCode,
+      deviceName: "Replacement phone",
+      platform: "android"
+    })
+  });
+  assert.equal(limitedPair.status, 409);
+  assert.match((await limitedPair.json()).message, /3 paired phone registrations/);
+
+  const otherHost = await registerHost(baseUrl);
+  const crossHostDelete = await fetch(
+    `${baseUrl}/v1/host/mobile-devices/${phones[1].deviceId}`,
+    {
+      method: "DELETE",
+      headers: authHeaders(otherHost.hostToken)
+    }
+  );
+  assert.equal(crossHostDelete.status, 404);
+
+  const hostDelete = await fetch(
+    `${baseUrl}/v1/host/mobile-devices/${phones[1].deviceId}`,
+    {
+      method: "DELETE",
+      headers: authHeaders(host.hostToken)
+    }
+  );
+  assert.equal(hostDelete.status, 200);
+  assert.deepEqual(await hostDelete.json(), { disconnected: true });
+
+  const revokedPhone = await fetch(`${baseUrl}/v1/mobile/inbox`, {
+    headers: authHeaders(phones[1].accessToken)
+  });
+  assert.equal(revokedPhone.status, 401);
+
+  const replacement = await pairPhone(baseUrl, replacementCode, "Replacement phone");
+  assert.ok(replacement.accessToken);
+
+  const mobileDisconnect = await fetch(`${baseUrl}/v1/mobile/device`, {
+    method: "DELETE",
+    headers: authHeaders(phones[0].accessToken)
+  });
+  assert.equal(mobileDisconnect.status, 200);
+  assert.deepEqual(await mobileDisconnect.json(), { disconnected: true });
+
+  const selfRevokedPhone = await fetch(`${baseUrl}/v1/mobile/inbox`, {
+    headers: authHeaders(phones[0].accessToken)
+  });
+  assert.equal(selfRevokedPhone.status, 401);
+
+  const status = await fetch(`${baseUrl}/v1/host/status`, {
+    headers: authHeaders(host.hostToken)
+  });
+  assert.deepEqual(
+    (await status.json()).mobileDevices.map((device) => device.deviceName).sort(),
+    ["Replacement phone", "Test phone 3"]
+  );
 });
 
 test("reuses a mobile Copilot session until the phone closes it", async (t) => {

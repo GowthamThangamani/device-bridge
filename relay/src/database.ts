@@ -55,6 +55,7 @@ export interface MobileDevicePresence {
   deviceId: string;
   deviceName: string;
   platform: string;
+  createdAt: string;
   lastSeenAt: string | null;
 }
 
@@ -64,6 +65,7 @@ type MobilePresenceRow = {
   id: string;
   device_name: string;
   platform: string;
+  created_at: string;
   last_seen_at: string | null;
 };
 type PairingRow = { host_id: string; expires_at: string };
@@ -329,15 +331,23 @@ export class RelayStore {
 
   getMobileDevicePresence(hostId: string): MobileDevicePresence[] {
     return this.getRows<MobilePresenceRow>(
-      `SELECT id, device_name, platform, last_seen_at
+      `SELECT id, device_name, platform, created_at, last_seen_at
        FROM mobile_devices WHERE host_id = ? ORDER BY created_at`,
       hostId
     ).map((device) => ({
       deviceId: device.id,
       deviceName: device.device_name,
       platform: device.platform,
+      createdAt: device.created_at,
       lastSeenAt: device.last_seen_at
     }));
+  }
+
+  removeMobileDevice(hostId: string, deviceId: string): boolean {
+    const result = this.database
+      .prepare("DELETE FROM mobile_devices WHERE host_id = ? AND id = ?")
+      .run(hostId, deviceId);
+    return result.changes === 1;
   }
 
   createPairingCode(hostId: string, codeHash: string, expiresAt: string): void {

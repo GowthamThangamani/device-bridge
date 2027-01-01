@@ -31,6 +31,7 @@ public sealed record PairedDeviceStatus(
     string DeviceName,
     string Platform,
     bool Online,
+    DateTimeOffset? CreatedAt,
     DateTimeOffset? LastSeenAt);
 
 public sealed record RelayHostStatus(
@@ -168,6 +169,16 @@ public sealed class RelayHostClient : IDisposable
             cancellationToken);
         await EnsureSuccessAsync(response, cancellationToken);
         return await ReadJsonAsync<RelayHostStatus>(response, cancellationToken);
+    }
+
+    public async Task UnpairMobileDeviceAsync(
+        string deviceId,
+        CancellationToken cancellationToken)
+    {
+        using var response = await _httpClient.DeleteAsync(
+            $"v1/host/mobile-devices/{Uri.EscapeDataString(deviceId)}",
+            cancellationToken);
+        await EnsureSuccessAsync(response, cancellationToken);
     }
 
     public async Task SubmitCommandResultAsync(

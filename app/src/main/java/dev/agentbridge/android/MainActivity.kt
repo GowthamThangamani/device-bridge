@@ -17,6 +17,7 @@ import android.os.Looper
 import android.text.Editable
 import android.text.InputType
 import android.text.TextWatcher
+import android.util.Log
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -71,6 +72,8 @@ class MainActivity : Activity() {
     private var taskDraft = ""
     private var copilotSessionStatus: String? = null
     private var contentScrollView: ScrollView? = null
+    private var isQrScanPending = false
+    private var pendingQrScanAction: (() -> Unit)? = null
 
     private val pollRunnable = object : Runnable {
         override fun run() {
@@ -101,6 +104,12 @@ class MainActivity : Activity() {
         super.onResume()
         isActivityResumed = true
         mainHandler.removeCallbacks(pollRunnable)
+        val pendingScanAction = pendingQrScanAction
+        pendingQrScanAction = null
+        if (pendingScanAction != null) {
+            Log.i(QR_SCAN_TAG, "Handling QR scan result after MainActivity resumed.")
+            pendingScanAction()
+        }
         if (accessToken != null) {
             refreshInbox()
             registerForPush()
@@ -139,6 +148,13 @@ class MainActivity : Activity() {
         super.onPause()
     }
 
+    override fun onStop() {
+        super.onStop()
+        if (isQrScanPending) {
+            Log.i(QR_SCAN_TAG, "MainActivity stopped while the scanner task is pending.")
+        }
+    }
+
     private fun scheduleNextInboxPoll() {
         mainHandler.removeCallbacks(pollRunnable)
         if (!isActivityResumed || accessToken == null) return
@@ -151,6 +167,7 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        pendingQrScanAction = null
         ioExecutor.shutdownNow()
         super.onDestroy()
     }
@@ -186,8 +203,12 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER_VERTICAL
         }
         actions.addView(
-            actionButton(if (accessToken == null) "Pair device" else "Manage connection", true) {
-                showPairingDialog()
+            actionButton(if (accessToken == null) "Pair device" else "Disconnect", true) {
+                if (accessToken == null) {
+                    showPairingDialog()
+                } else {
+                    confirmDisconnect()
+                }
             },
             LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
                 marginEnd = dp(8)
@@ -730,48 +751,211 @@ class MainActivity : Activity() {
         dialog.show()
     }
 
+    private fun confirmDisconnect() {
+        AlertDialog.Builder(this)
+            .setTitle("Disconnect this phone?")
+            .setMessage(
+                "This removes this phone's pairing from the relay. Scan a new code to reconnect."
+            )
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Disconnect") { _, _ -> disconnectFromRelay() }
+            .show()
+    }
+
+    private fun disconnectFromRelay() {
+        val endpoint = relayUrl
+        val token = accessToken
+        if (endpoint.isNullOrBlank() || token.isNullOrBlank()) {
+            showError("This phone is not paired with a relay.")
+            return
+        }
+
+        isLoading = true
+        statusError = null
+        render()
+
+        ioExecutor.execute {
+            try {
+                CommunicatorApi(endpoint, token).disconnect()
+                runOnUiThread {
+                    clearLocalPairingState()
+                    Toast.makeText(
+                        this,
+                        "This phone is disconnected and unpaired.",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            } catch (exception: IOException) {
+                if (exception is RelayApiException && exception.statusCode == 401) {
+                    runOnUiThread {
+                        clearLocalPairingState()
+                        Toast.makeText(
+                            this,
+                            "This phone was already disconnected from the relay.",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                } else {
+                    showError(
+                        exception.message
+                            ?: "Could not disconnect from the relay. This phone may still be paired."
+                    )
+                }
+            } catch (exception: JSONException) {
+                showError("The relay returned an invalid disconnect response.")
+            }
+        }
+    }
+
+    private fun clearLocalPairingState() {
+        tokenStore.clear()
+        preferences.edit()
+            .remove(KEY_RELAY_URL)
+            .remove(KEY_DEVICE_ID)
+            .apply()
+        mainHandler.removeCallbacks(pollRunnable)
+        relayUrl = null
+        accessToken = null
+        inbox = InboxSnapshot(emptyList(), emptyList())
+        isLoading = false
+        isRefreshingInbox = false
+        statusError = null
+        relayReachable = null
+        pushStatus = null
+        pushTokenRequestInFlight = false
+        requestedRequestId = null
+        submittedTaskId = null
+        stopRequestedTaskId = null
+        copilotSessionStatus = null
+        render()
+    }
+
     private fun scanPairingQrCode(initialRelayUrl: String, initialPairingCode: String) {
+        if (isQrScanPending) {
+            Log.w(QR_SCAN_TAG, "Ignoring duplicate scan request while a scan is already pending.")
+            return
+        }
+
         val options = GmsBarcodeScannerOptions.Builder()
             .setBarcodeFormats(Barcode.FORMAT_QR_CODE)
             .enableAutoZoom()
             .build()
 
-        GmsBarcodeScanning.getClient(this, options)
-            .startScan()
-            .addOnSuccessListener(this) { barcode ->
-                val pairing = parsePairingQrPayload(barcode.rawValue)
-                if (pairing == null) {
-                    showPairingDialog(initialRelayUrl, initialPairingCode)
-                    Toast.makeText(
-                        this,
-                        "That QR code is not a Device Bridge pairing code.",
-                        Toast.LENGTH_LONG
-                    ).show()
-                    return@addOnSuccessListener
-                }
+        isQrScanPending = true
+        Log.i(QR_SCAN_TAG, "Starting Google Code Scanner.")
+        try {
+            GmsBarcodeScanning.getClient(this, options)
+                .startScan()
+                .addOnSuccessListener { barcode ->
+                    isQrScanPending = false
+                    val rawValue = barcode.rawValue
+                    Log.i(
+                        QR_SCAN_TAG,
+                        "Scanner returned format=${barcode.format}, payloadLength=${rawValue?.length ?: 0}."
+                    )
+                    val pairing = parsePairingQrPayload(rawValue)
+                    if (pairing == null) {
+                        Log.w(QR_SCAN_TAG, "Scanned barcode was not a valid Device Bridge pairing payload.")
+                        runQrScanActionWhenResumed {
+                            showPairingDialog(initialRelayUrl, initialPairingCode)
+                            Toast.makeText(
+                                this,
+                                "That QR code is not a Device Bridge pairing code.",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
+                        return@addOnSuccessListener
+                    }
 
-                Toast.makeText(
-                    this,
-                    "QR code scanned. Pairing with relay…",
-                    Toast.LENGTH_SHORT
-                ).show()
-                pairWithRelay(pairing.relayUrl, pairing.pairingCode)
-            }
-            .addOnCanceledListener(this) {
-                showPairingDialog(initialRelayUrl, initialPairingCode)
-            }
-            .addOnFailureListener(this) {
-                showPairingDialog(initialRelayUrl, initialPairingCode)
-                Toast.makeText(
-                    this,
-                    "QR scanning is unavailable. Enter the URL and code manually.",
-                    Toast.LENGTH_LONG
-                ).show()
-            }
+                    Log.i(QR_SCAN_TAG, "Pairing payload accepted; starting relay pairing.")
+                    runQrScanActionWhenResumed {
+                        Toast.makeText(
+                            this,
+                            "QR code scanned. Pairing with relay…",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                        pairWithRelay(pairing.relayUrl, pairing.pairingCode)
+                    }
+                }
+                .addOnCanceledListener {
+                    isQrScanPending = false
+                    Log.i(QR_SCAN_TAG, "Google Code Scanner was canceled.")
+                    runQrScanActionWhenResumed {
+                        showPairingDialog(initialRelayUrl, initialPairingCode)
+                    }
+                }
+                .addOnFailureListener { exception ->
+                    isQrScanPending = false
+                    handleQrScannerFailure(
+                        initialRelayUrl,
+                        initialPairingCode,
+                        exception
+                    )
+                }
+        } catch (exception: IllegalStateException) {
+            isQrScanPending = false
+            handleQrScannerFailure(
+                initialRelayUrl,
+                initialPairingCode,
+                exception
+            )
+        } catch (exception: SecurityException) {
+            isQrScanPending = false
+            handleQrScannerFailure(
+                initialRelayUrl,
+                initialPairingCode,
+                exception
+            )
+        }
+    }
+
+    private fun runQrScanActionWhenResumed(action: () -> Unit) {
+        if (isFinishing || isDestroyed) {
+            Log.w(QR_SCAN_TAG, "Discarding QR scan UI action because MainActivity is destroyed.")
+            return
+        }
+
+        if (isActivityResumed) {
+            action()
+        } else {
+            pendingQrScanAction = action
+            Log.i(QR_SCAN_TAG, "Deferring QR scan result until MainActivity resumes.")
+        }
+    }
+
+    private fun handleQrScannerFailure(
+        initialRelayUrl: String,
+        initialPairingCode: String,
+        exception: Exception
+    ) {
+        logQrFailure("Google Code Scanner", exception)
+        runQrScanActionWhenResumed {
+            showPairingDialog(initialRelayUrl, initialPairingCode)
+            Toast.makeText(
+                this,
+                "QR scanning failed (${exception.javaClass.simpleName}). Enter the URL and code manually.",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+    }
+
+    private fun logQrFailure(stage: String, exception: Exception) {
+        val detail = exception.message
+            ?.replace(Regex("[\\r\\n\\t]+"), " ")
+            ?.take(200)
+        Log.e(
+            QR_SCAN_TAG,
+            "$stage failed (${exception.javaClass.simpleName})" +
+                (detail?.let { ": $it" } ?: "")
+        )
     }
 
     private fun parsePairingQrPayload(rawValue: String?): PairingQrDetails? {
         if (rawValue.isNullOrBlank() || rawValue.length > MAX_PAIRING_QR_LENGTH) {
+            Log.w(
+                QR_SCAN_TAG,
+                "Rejected QR payload with invalid length=${rawValue?.length ?: 0}."
+            )
             return null
         }
 
@@ -780,6 +964,7 @@ class MainActivity : Activity() {
             if (payload.optString("type") != PAIRING_QR_TYPE ||
                 payload.optInt("version") != PAIRING_QR_VERSION
             ) {
+                Log.w(QR_SCAN_TAG, "Rejected QR payload with unexpected type or version.")
                 return null
             }
 
@@ -788,16 +973,27 @@ class MainActivity : Activity() {
             if (endpoint.isBlank() || !endpoint.startsWith("https://", ignoreCase = true) ||
                 pairingCode.isBlank()
             ) {
+                Log.w(QR_SCAN_TAG, "Rejected QR payload with invalid relay URL or missing pairing code.")
                 null
             } else {
                 PairingQrDetails(endpoint, pairingCode)
             }
-        } catch (_: JSONException) {
+        } catch (exception: JSONException) {
+            Log.w(
+                QR_SCAN_TAG,
+                "Rejected QR payload that was not valid JSON (${exception.javaClass.simpleName})."
+            )
             null
         }
     }
 
     private fun pairWithRelay(endpoint: String, pairingCode: String) {
+        if (accessToken != null) {
+            showError("Disconnect this phone before pairing it again.")
+            return
+        }
+
+        Log.i(QR_SCAN_TAG, "Sending pairing code to relay.")
         statusError = null
         isLoading = true
         render()
@@ -812,6 +1008,7 @@ class MainActivity : Activity() {
                     .apply()
 
                 runOnUiThread {
+                    Log.i(QR_SCAN_TAG, "Relay pairing succeeded.")
                     relayUrl = endpoint
                     accessToken = result.accessToken
                     statusError = null
@@ -821,12 +1018,16 @@ class MainActivity : Activity() {
                     refreshInbox()
                 }
             } catch (exception: IOException) {
+                logQrFailure("Relay pairing", exception)
                 showError(exception.message ?: "Could not connect to the relay.")
             } catch (exception: JSONException) {
+                logQrFailure("Relay pairing response", exception)
                 showError("The relay returned an invalid pairing response.")
             } catch (exception: GeneralSecurityException) {
+                logQrFailure("Store pairing token", exception)
                 showError("The session token could not be stored securely.")
             } catch (exception: IllegalArgumentException) {
+                logQrFailure("Relay pairing URL", exception)
                 showError(exception.message ?: "Check the relay URL and try again.")
             }
         }
@@ -879,6 +1080,15 @@ class MainActivity : Activity() {
                 }
             } catch (exception: IOException) {
                 runOnUiThread {
+                    if (exception is RelayApiException && exception.statusCode == 401) {
+                        clearLocalPairingState()
+                        Toast.makeText(
+                            this,
+                            "The Windows host disconnected this phone. Pair again to reconnect.",
+                            Toast.LENGTH_LONG
+                        ).show()
+                        return@runOnUiThread
+                    }
                     val reachable = exception is RelayApiException
                     val message = exception.message ?: "Could not refresh the relay inbox."
                     val shouldRender =
@@ -1324,6 +1534,7 @@ class MainActivity : Activity() {
         (value * resources.displayMetrics.density).toInt()
 
     companion object {
+        private const val QR_SCAN_TAG = "DeviceBridgeQr"
         const val PREFERENCES_NAME = "relay_settings"
         const val KEY_RELAY_URL = "relay_url"
         const val KEY_DEVICE_ID = "device_id"

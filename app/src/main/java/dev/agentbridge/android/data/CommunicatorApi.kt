@@ -32,6 +32,11 @@ class CommunicatorApi(
     }
 
     @Throws(IOException::class, JSONException::class)
+    fun disconnect() {
+        execute("DELETE", "/v1/mobile/device")
+    }
+
+    @Throws(IOException::class, JSONException::class)
     fun getInbox(): InboxSnapshot {
         val response = execute("GET", "/v1/mobile/inbox")
         val pending = response.getJSONArray("pendingRequests").toPendingRequests()
