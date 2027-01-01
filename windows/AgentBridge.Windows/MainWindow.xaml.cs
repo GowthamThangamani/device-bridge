@@ -1063,8 +1063,9 @@ public partial class MainWindow : Window
                 switch (action.Kind)
                 {
                     case DesktopActionKind.Done:
-                        if (instruction.Contains("save", StringComparison.OrdinalIgnoreCase) &&
-                            snapshot.Target.Title.TrimStart().StartsWith('*'))
+                        if (DesktopSaveCompletionGuard.IsUnresolved(
+                                instruction,
+                                snapshot.Target.Title))
                         {
                             previousOutcome =
                                 "The foreground window title still shows unsaved changes. Use " +

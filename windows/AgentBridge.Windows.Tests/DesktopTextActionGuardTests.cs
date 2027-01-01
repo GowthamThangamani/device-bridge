@@ -61,6 +61,26 @@ public sealed class DesktopTextActionGuardTests
         Assert.Equal("CTRL+S", action.Key);
     }
 
+    [Theory]
+    [InlineData("Save the document.", "*Untitled - Notepad")]
+    [InlineData("Save the document.", "Save As")]
+    public void DoesNotAcceptCompletionWhileSaveIsUnresolved(
+        string instruction,
+        string windowTitle)
+    {
+        Assert.True(DesktopSaveCompletionGuard.IsUnresolved(instruction, windowTitle));
+    }
+
+    [Theory]
+    [InlineData("Open Notepad and type Hello World.", "*Untitled - Notepad")]
+    [InlineData("Save the document.", "Hello World.txt - Notepad")]
+    public void AcceptsCompletionWhenSaveIsNotPending(
+        string instruction,
+        string windowTitle)
+    {
+        Assert.False(DesktopSaveCompletionGuard.IsUnresolved(instruction, windowTitle));
+    }
+
     private static ActiveWindowMetadata CreateWindow(IntPtr handle) =>
         new(
             "notepad",

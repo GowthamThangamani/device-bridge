@@ -282,6 +282,18 @@ public sealed class DesktopTextActionGuard
     }
 }
 
+public static class DesktopSaveCompletionGuard
+{
+    public static bool IsUnresolved(string instruction, string windowTitle)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(instruction);
+        ArgumentNullException.ThrowIfNull(windowTitle);
+        return instruction.Contains("save", StringComparison.OrdinalIgnoreCase) &&
+            (windowTitle.TrimStart().StartsWith('*') ||
+             windowTitle.Contains("Save As", StringComparison.OrdinalIgnoreCase));
+    }
+}
+
 public static class DesktopInputController
 {
     private const uint InputMouse = 0;
