@@ -948,6 +948,7 @@ public partial class MainWindow : Window
         var status = "failed";
         var summary = "Desktop control did not complete. Check the Windows host log.";
         var autoApproveRemaining = false;
+        var textActionGuard = new DesktopTextActionGuard();
         var progress = new RelayTaskProgressReporter(
             relayClient,
             command.Id,
@@ -1040,12 +1041,45 @@ public partial class MainWindow : Window
 
                 var action = DesktopActionParser.Parse(actionOutput, captureForActions);
                 DesktopInputController.ValidateAction(action, captureForActions, snapshot.Target);
+                if (textActionGuard.ShouldSuppress(action, snapshot.Target))
+                {
+                    previousOutcome =
+                        "No input was sent. The immediately preceding type action already entered " +
+                        "the same or overlapping text in this window. Inspect the screenshot and " +
+                        "continue with the remaining task; do not retype it.";
+                    progress.AppendAction(
+                        "Suppressed repeated or overlapping text; no keystrokes were sent.");
+                    progress.SetPhase(
+                        "capturing",
+                        "Repeated typing was blocked; checking the current screen.");
+                    AppendLog(
+                        "Suppressed an adjacent repeated or overlapping text action in the same window.");
+                    continue;
+                }
+
                 var actionDescription =
                     DescribeDesktopAction(action, snapshot.Target, captureForActions);
                 AppendLog($"Desktop step {turn}: {actionDescription}");
                 switch (action.Kind)
                 {
                     case DesktopActionKind.Done:
+                        if (instruction.Contains("save", StringComparison.OrdinalIgnoreCase) &&
+                            snapshot.Target.Title.TrimStart().StartsWith('*'))
+                        {
+                            previousOutcome =
+                                "The foreground window title still shows unsaved changes. Use " +
+                                "CTRL+S, complete Save As if required, and verify the document is " +
+                                "saved before reporting done.";
+                            progress.AppendAction(
+                                "Ignored a completion response while the document still showed unsaved changes.");
+                            progress.SetPhase(
+                                "capturing",
+                                "The document is still marked unsaved; continuing the task.");
+                            AppendLog(
+                                "Luna reported completion while the foreground title still indicated unsaved changes.");
+                            continue;
+                        }
+
                         completionSummary = action.Summary ?? "Desktop task completed.";
                         finished = true;
                         break;
@@ -1199,6 +1233,7 @@ public partial class MainWindow : Window
                                 "No input was sent; the task will be replanned from a fresh screenshot.");
                             continue;
                         }
+                        textActionGuard.RecordExecuted(action, snapshot.Target);
                         previousOutcome = autoApproveRemaining
                             ? $"The user approved all remaining actions for this desktop task; Windows executed: {actionDescription}"
                             : $"The user approved this single action and Windows executed it: {actionDescription}";

@@ -110,7 +110,7 @@ public static class DesktopActionParser
         EnsureProperties(root, "action", "key", "reason");
         var key = RequiredString(root, "key", 20).ToUpperInvariant();
         if (key is not (
-            "ENTER" or "TAB" or "ESC" or "BACKSPACE" or "DELETE" or
+            "ENTER" or "TAB" or "ESC" or "BACKSPACE" or "DELETE" or "CTRL+S" or
             "ARROWUP" or "ARROWDOWN" or "ARROWLEFT" or "ARROWRIGHT" or
             "HOME" or "END" or "PAGEUP" or "PAGEDOWN" or "SPACE"))
         {
@@ -241,6 +241,47 @@ public static class DesktopActionParser
     }
 }
 
+public sealed class DesktopTextActionGuard
+{
+    private const int MinimumOverlapLength = 4;
+
+    private string? _lastText;
+    private IntPtr _lastWindowHandle;
+    private bool _lastActionWasType;
+
+    public bool ShouldSuppress(DesktopAction action, ActiveWindowMetadata target)
+    {
+        ArgumentNullException.ThrowIfNull(action);
+        ArgumentNullException.ThrowIfNull(target);
+        if (action.Kind != DesktopActionKind.Type ||
+            !_lastActionWasType ||
+            _lastWindowHandle != target.WindowHandle ||
+            string.IsNullOrWhiteSpace(_lastText) ||
+            string.IsNullOrWhiteSpace(action.Text))
+        {
+            return false;
+        }
+
+        var previousText = _lastText.Trim();
+        var nextText = action.Text.Trim();
+        return string.Equals(previousText, nextText, StringComparison.OrdinalIgnoreCase) ||
+            (previousText.Length >= MinimumOverlapLength &&
+             nextText.Length >= MinimumOverlapLength &&
+             (previousText.Contains(nextText, StringComparison.OrdinalIgnoreCase) ||
+              nextText.Contains(previousText, StringComparison.OrdinalIgnoreCase)));
+    }
+
+    public void RecordExecuted(DesktopAction action, ActiveWindowMetadata target)
+    {
+        ArgumentNullException.ThrowIfNull(action);
+        ArgumentNullException.ThrowIfNull(target);
+
+        _lastActionWasType = action.Kind == DesktopActionKind.Type;
+        _lastText = _lastActionWasType ? action.Text : null;
+        _lastWindowHandle = _lastActionWasType ? target.WindowHandle : IntPtr.Zero;
+    }
+}
+
 public static class DesktopInputController
 {
     private const uint InputMouse = 0;
@@ -252,6 +293,8 @@ public static class DesktopInputController
     private const uint MouseWheel = 0x0800;
     private const uint KeyUp = 0x0002;
     private const uint KeyUnicode = 0x0004;
+    private const ushort VirtualKeyControl = 0x11;
+    private const ushort VirtualKeyS = 0x53;
 
     private static readonly IReadOnlyDictionary<string, ushort> VirtualKeys =
         new Dictionary<string, ushort>(StringComparer.Ordinal)
@@ -446,6 +489,13 @@ public static class DesktopInputController
 
     private static void PressKey(string key, ActiveWindowMetadata target)
     {
+        if (key == "CTRL+S")
+        {
+            EnsureTargetStillMatches(target);
+            PressSaveShortcut();
+            return;
+        }
+
         if (!VirtualKeys.TryGetValue(key, out var virtualKey))
         {
             throw new InvalidDataException("The requested key is not allowed.");
@@ -456,6 +506,30 @@ public static class DesktopInputController
             KeyboardInput(virtualKey, keyUp: false),
             KeyboardInput(virtualKey, keyUp: true)
         ]);
+    }
+
+    private static void PressSaveShortcut()
+    {
+        var inputs = new[]
+        {
+            KeyboardInput(VirtualKeyControl, keyUp: false),
+            KeyboardInput(VirtualKeyS, keyUp: false),
+            KeyboardInput(VirtualKeyS, keyUp: true),
+            KeyboardInput(VirtualKeyControl, keyUp: true)
+        };
+        var inserted = SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<NativeInput>());
+        if (inserted != inputs.Length)
+        {
+            var error = Marshal.GetLastPInvokeError();
+            _ = SendInput(
+                2,
+                [
+                    KeyboardInput(VirtualKeyS, keyUp: true),
+                    KeyboardInput(VirtualKeyControl, keyUp: true)
+                ],
+                Marshal.SizeOf<NativeInput>());
+            ThrowInputError(inserted, inputs.Length, error);
+        }
     }
 
     private static void EnsureTargetStillMatches(ActiveWindowMetadata target)
@@ -518,9 +592,12 @@ public static class DesktopInputController
         }
     }
 
-    private static void ThrowInputError(uint inserted, int expected)
+    private static void ThrowInputError(
+        uint inserted,
+        int expected,
+        int? errorOverride = null)
     {
-        var error = Marshal.GetLastPInvokeError();
+        var error = errorOverride ?? Marshal.GetLastPInvokeError();
         if (error != 0)
         {
             throw new Win32Exception(
